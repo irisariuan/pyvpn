@@ -82,6 +82,14 @@ async def test_dns_answers_take_fast_path_and_survive_reapply(config: Config) ->
     assert backend.last.policies[2].dests == DestSet(3, frozenset({NET_A}))
 
 
+async def test_dns_callback_accepts_the_name_chain(config: Config) -> None:
+    r, backend, dns = make()
+    dns.on_answer(r.add_dests)
+    await r.set_config(config)
+    await dns.answer(DestSet(3, frozenset({NET_A})), ("selected.example", "edge.example"))
+    assert backend.sets == [DestSet(3, frozenset({NET_A}))]
+
+
 async def test_dns_answer_for_unfiltered_policy_is_not_pushed(config: Config) -> None:
     r, backend, _ = make()
     await r.set_config(config)

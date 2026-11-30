@@ -363,8 +363,13 @@ class Reconciler:
             if not self._batch_depth:
                 await self._reconcile_locked()
 
-    async def add_dests(self, dests: DestSet) -> None:
-        """DNS callback: return only once ``dests`` is governed by installed rules."""
+    async def add_dests(self, dests: DestSet, names: tuple[str, ...] = ()) -> None:
+        """DNS callback: return only once ``dests`` is governed by installed rules.
+
+        ``names`` is the DNS chain the addresses came from. A reload needs it to
+        re-decide a name against the new rules; the reclassification that uses
+        it lands in a follow-up, so it is accepted and ignored for now.
+        """
         generation = self._committed
         async with self._lock:
             if generation != self._generation:
