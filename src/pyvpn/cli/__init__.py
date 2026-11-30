@@ -9,9 +9,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from pyvpn import __version__
+from pyvpn.apps.exclusions import config_exclusion_problems, exclusion_warnings
 from pyvpn.apps.launcher import DaemonUnavailable as LauncherUnavailable
 from pyvpn.apps.launcher import run as run_app
 from pyvpn.apps.netns import NetworkNamespaceUnavailable
+from pyvpn.cli.asn import add_asn_parser, add_cache_dir_argument, resolver_from_args, run_asn
 from pyvpn.cli.install import (
     InstallError,
     InstallFile,
@@ -30,6 +32,8 @@ from pyvpn.cli.output import (
 )
 from pyvpn.config import (
     ConfigError,
+    ConfigFileError,
+    ConfigValidationError,
     load_config,
 )
 from pyvpn.constants import SOCKET_PATH
@@ -69,15 +73,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     test = commands.add_parser("test", help="validate configuration and policy rules")
     test.add_argument("config", nargs="?", default=None, help="configuration JSON path")
+    add_cache_dir_argument(test)
 
     commands.add_parser("reload", help="reload the daemon configuration")
     commands.add_parser("disable", help="remove pyvpn routing and rules")
+    commands.add_parser("enable", help="reinstall pyvpn routing after disable")
     commands.add_parser("audit", help="describe routing and leak protection")
 
     run = commands.add_parser("run", help="place a launched process in a policy")
     run.add_argument("-p", "--policy", required=True, help="policy name or id")
     run.add_argument("--socket", default=argparse.SUPPRESS, help="daemon socket path")
-    run.add_argument("--isolation", choices=("none", "netns"), default="none")
+    run.add_argument(
+        "--isolation",
+        choices=("auto", "none", "netns"),
+        default="auto",
+        help="auto (default): what the policy's config says",
+    )
     run.add_argument("command_args", nargs=argparse.REMAINDER, help="command and arguments")
 
     install = commands.add_parser("install", help="render or write systemd installation files")
@@ -104,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     rules_check = rules_commands.add_parser("check", help="check a rule file")
     rules_check.add_argument("file", help="rule file")
     rules_check.add_argument("--convert", action="store_true", help="accept foreign list formats")
+    add_cache_dir_argument(rules_check)
 
     rules_test = rules_commands.add_parser("test", help="test rule matching")
     rules_test.add_argument("source", help="rule file or config policy/name")
@@ -116,6 +128,8 @@ def build_parser() -> argparse.ArgumentParser:
     rules_export = rules_commands.add_parser("export", help="export a config policy")
     rules_export.add_argument("policy", help="policy name")
     rules_export.add_argument("--config", default=None, help="configuration JSON path")
+
+    add_asn_parser(commands)
     return parser
 
 
@@ -182,18 +196,56 @@ def _run_policy(args: argparse.Namespace, as_json: bool) -> int:
     return 0
 
 
+_SCHEMA_FAILED = ": configuration validation failed"
+
+
+def _config_problems(exc: ConfigFileError | ConfigValidationError) -> list[str]:
+    """one line per problem: ``source: error: location: message`` for schema errors."""
+    if not isinstance(exc, ConfigValidationError) or not exc.problems:
+        return [f"error: {exc}"]
+    if exc.message.endswith(_SCHEMA_FAILED):
+        source = exc.message.removesuffix(_SCHEMA_FAILED)
+        return [f"{source}: error: {problem}" for problem in exc.problems]
+    return [f"error: {exc.message} ({problem})" for problem in exc.problems]
+
+
 def _run_test(args: argparse.Namespace, as_json: bool) -> int:
-    config = load_config(args.config)
-    result = check_config(config)
+    try:
+        config = load_config(args.config)
+    except (ConfigFileError, ConfigValidationError) as exc:
+        problems = _config_problems(exc)
+        output = "\n".join([*problems, "errors found"]) + "\n"
+        if as_json:
+            print_json({"ok": False, "output": output, "errors": problems})
+        else:
+            sys.stdout.write(output)
+        return 1
+    result = check_config(config, resolver_from_args(args))
+    output, code = result.output, result.code
+    exclusion_errors = [
+        problem.replace(": ", ": error: ", 1) for problem in config_exclusion_problems(config)
+    ]
+    warnings = [w.replace(": ", ": warning: ", 1) for w in exclusion_warnings(config)]
+    if warnings:
+        output = "\n".join(warnings) + "\n" + output
+    if exclusion_errors:
+        # The daemon refuses these configs (PLAN.md §3.3); say so here too.
+        output = "\n".join(exclusion_errors) + "\n" + output.replace("ok\n", "errors found\n")
+        code = 1
     if as_json:
-        print_json({"ok": result.code == 0, "output": result.output})
+        print_json({"ok": code == 0, "output": output})
     else:
-        sys.stdout.write(result.output)
-    return result.code
+        sys.stdout.write(output)
+    return code
 
 
 def _run_mutation(client: DaemonClient, as_json: bool, action: str) -> int:
-    result = client.reload() if action == "reload" else client.disable()
+    if action == "reload":
+        result = client.reload()
+    elif action == "enable":
+        result = client.enable()
+    else:
+        result = client.disable()
     if as_json:
         print_json(result)
     else:
@@ -232,7 +284,7 @@ def _run_app(args: argparse.Namespace) -> int:
     elif args.policy.isascii() and args.policy.isdigit():
         policy = int(args.policy)
     try:
-        run_app(
+        code = run_app(
             policy,
             command,
             socket_path=args.socket if args.socket is not None else SOCKET_PATH,
@@ -247,7 +299,8 @@ def _run_app(args: argparse.Namespace) -> int:
     ) as exc:
         print(f"pyvpn: {exc}", file=sys.stderr)
         return 1
-    return 0
+    # ``none`` replaces this process; ``netns`` returns the command's status.
+    return code if isinstance(code, int) else 0
 
 
 def _redirect_path(path: Path, root: str | None) -> Path:
@@ -321,7 +374,7 @@ def _read_text_file(path: str) -> str:
 def _run_rules(args: argparse.Namespace, as_json: bool) -> int:
     if args.rules_command == "check":
         text = _read_text_file(args.file)
-        result = check(text, args.file, convert=args.convert)
+        result = check(text, args.file, convert=args.convert, asn_prefixes=resolver_from_args(args))
         if as_json:
             print_json({"ok": result.code == 0, "output": result.output})
         else:
@@ -391,7 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_policy(args, args.json)
         if args.command == "test":
             return _run_test(args, args.json)
-        if args.command in {"reload", "disable"}:
+        if args.command in {"reload", "disable", "enable"}:
             socket_path = args.socket if args.socket is not None else None
             client = DaemonClient(socket_path) if socket_path is not None else DaemonClient()
             return _run_mutation(client, args.json, args.command)
@@ -405,6 +458,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_desktop(args, args.json)
         if args.command == "rules":
             return _run_rules(args, args.json)
+        if args.command == "asn":
+            return run_asn(args, args.json)
     except (ConfigError, DaemonClientError, InstallError) as exc:
         print(f"pyvpn: {exc}", file=sys.stderr)
         return 1

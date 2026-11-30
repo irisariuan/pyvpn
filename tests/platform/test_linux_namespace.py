@@ -161,9 +161,13 @@ def _install_counters() -> None:
 _CHILD = """
 import os, socket, sys
 cgroup, addr, port, mark = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+uid = int(sys.argv[5])
 if cgroup:
     with open(f"/sys/fs/cgroup/{cgroup}/cgroup.procs", "w") as f:
         f.write(str(os.getpid()))
+if uid >= 0:
+    os.setgid(uid)
+    os.setuid(uid)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(3)
 if mark:
@@ -177,8 +181,50 @@ except OSError as e:
 """
 
 
-def _send(cgroup: str | None, addr: str = REMOTE, port: int = PORT, mark: int = 0) -> str:
-    return _run(sys.executable, "-c", _CHILD, cgroup or "", addr, str(port), str(mark))
+def _send(
+    cgroup: str | None, addr: str = REMOTE, port: int = PORT, mark: int = 0, uid: int = -1
+) -> str:
+    """Send one datagram from a child process, as ``uid`` when it is set."""
+    return _run(sys.executable, "-c", _CHILD, cgroup or "", addr, str(port), str(mark), str(uid))
+
+
+_HELD = """
+import os, socket, sys
+cgroup, addr, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if cgroup:
+    with open(f"/sys/fs/cgroup/{cgroup}/cgroup.procs", "w") as f:
+        f.write(str(os.getpid()))
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect((addr, port))  # one socket, one conntrack entry, for every send
+for _ in sys.stdin:
+    try:
+        s.send(b"pyvpn")
+        print("sent", flush=True)
+    except OSError as e:
+        print("send failed:", e, flush=True)
+"""
+
+
+class _Held:
+    """A process that keeps one UDP flow open and sends on request."""
+
+    def __init__(self, cgroup: str | None, addr: str = REMOTE, port: int = PORT) -> None:
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _HELD, cgroup or "", addr, str(port)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    def send(self) -> str:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write("\n")
+        self.proc.stdin.flush()
+        return self.proc.stdout.readline().strip()
+
+    def close(self) -> None:
+        self.proc.kill()
+        self.proc.wait()
 
 
 _DNS_CLIENT = """
@@ -390,6 +436,43 @@ async def _worker(cgroup: str) -> None:
     assert _send(cgroup, REMOTE, 7777).strip() == "reply"
     _run("sysctl", "-q", "net.ipv4.conf.all.rp_filter=0")
 
+    # Drop precedence for tracked flows: policy 1 (the cgroup) has drop
+    # rules but routes nothing yet; policy 2 (every process) routes REMOTE.
+    # Once policy 1 learns to drop REMOTE, its app's flow that policy 2
+    # marked earlier is cut too, while other processes keep policy 2's route.
+    dropper = replace(active, dests=DestSet(1), drops=DestSet(1, drop=True), dns_stub_port=None)
+    everyone = PolicyPlan(
+        policy_id=2,
+        mark=policy_mark(2),
+        table=policy_table(2),
+        rule_pref=policy_rule_pref(2),
+        route="dev",
+        interface="d0",
+        gateway=None,
+        apps=AppBinding(2, any_process=True),
+        dests=DestSet(2, frozenset({IPv4Network(f"{REMOTE}/32")})),
+        leak=LeakSettings(),
+        dns_stub_port=None,
+    )
+    await backend.apply(RoutingPlan((dropper, everyone)))
+    in_policy, outside = _Held(cgroup), _Held(None)
+    try:
+        before = _counters()
+        assert in_policy.send() == "sent" and outside.send() == "sent"
+        assert _delta(before) == {"target_data": 2}, _delta(before)
+        await backend.add_to_set(DestSet(1, frozenset({IPv4Network(f"{REMOTE}/32")}), drop=True))
+        before = _counters()
+        in_policy.send()
+        in_policy.send()  # the first reject may surface as this send's error
+        assert outside.send() == "sent"
+        assert _delta(before) == {"target_data": 1}, _delta(before)
+        before = _counters()
+        _send(cgroup)  # a new flow from policy 1's app
+        assert _delta(before) == {}, _delta(before)
+    finally:
+        in_policy.close()
+        outside.close()
+
     # teardown -> nothing pyvpn owns is left.
     await backend.teardown()
     tables, rules, routes = _pyvpn_state()
@@ -400,6 +483,42 @@ async def _worker(cgroup: str) -> None:
     before = _counters()
     _send(cgroup)
     assert _delta(before) == {"wan_data": 1}, _delta(before)
+
+    # exclude_apps by uid on a policy for every process (PLAN.md §3.3): the
+    # excluded uid skips both the route and the DNS redirect; any other uid
+    # (here root) stays governed by both.
+    excluded_uid = 65534  # nobody
+    exempting = replace(
+        active,
+        apps=AppBinding(1, any_process=True, exclude_uids=(excluded_uid,)),
+        dests=DestSet(1, frozenset({IPv4Network(f"{REMOTE}/32")})),
+    )
+    await backend.apply(RoutingPlan((exempting,)))
+    chains = _run("nft", "list", "table", "inet", "pyvpn")
+    assert f"meta skuid != {excluded_uid} jump p1" in chains, chains
+    before = _counters()
+    _send(None)
+    _send(None, uid=excluded_uid)
+    assert _delta(before) == {"target_data": 1, "wan_data": 1}, _delta(before)
+    stub = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    stub.bind(("127.0.0.1", dns_stub_port(1)))
+    stub.settimeout(5)
+    try:
+        before = _counters()
+        _send(None, DNS_REMOTE, 53)  # covered: redirected to the stub
+        assert stub.recvfrom(64)[0] == b"pyvpn"
+        _send(None, DNS_REMOTE, 53, uid=excluded_uid)  # excluded: normal route
+        assert _delta(before) == {"wan_dns": 1}, _delta(before)
+    finally:
+        stub.close()
+    # Kill switch: the covered uid's traffic to the destination is dropped,
+    # the excluded uid's still leaves through the normal route.
+    await backend.apply(RoutingPlan((replace(exempting, route="unreachable", interface=None),)))
+    before = _counters()
+    _send(None)
+    _send(None, uid=excluded_uid)
+    assert _delta(before) == {"wan_data": 1}, _delta(before)
+    await backend.teardown()
 
     # A destination policy for every process must not catch the kernel
     # tunnel's own packets to an endpoint inside its destination set.

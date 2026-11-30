@@ -102,7 +102,7 @@ def make(
 
 def test_constructible_without_arguments_and_reports_capabilities() -> None:
     backend: Backend = LinuxBackend()
-    assert backend.capabilities == Capabilities(transparent=True, per_app_dns=True)
+    assert backend.capabilities == Capabilities(transparent=True, per_app_dns=True, netns=True)
 
 
 def test_apply_guards_route_changes_until_nft_commit(cgroups: Path) -> None:
@@ -568,6 +568,27 @@ def test_idle_exclusion_cgroup_appearing_or_leaving_is_reapplied(cgroups: Path) 
         idle.rmdir()
         assert await backend.recheck_cgroups()
         assert excluded_cgroup([2]) not in nft.scripts[-1]
+        await backend.teardown()
+
+    asyncio.run(scenario())
+
+
+def test_drop_answers_go_to_the_drop_set_and_survive_a_reapply(cgroups: Path) -> None:
+    backend, nft, _, _ = make(cgroups)
+    drop = DestSet(1, frozenset({IPv4Network("192.0.2.0/24")}), drop=True)
+    route = DestSet(1, frozenset({IPv4Network("198.51.100.0/24")}))
+
+    async def scenario() -> None:
+        await backend.apply(
+            RoutingPlan((policy(1, dests=DestSet(1), drops=DestSet(1, drop=True)),))
+        )
+        await backend.add_to_set(drop)
+        assert nft.scripts[-1] == "add element inet pyvpn p1_drop_v4 { 192.0.2.0/24 }\n"
+        await backend.add_to_set(route)
+        assert nft.scripts[-1] == "add element inet pyvpn p1_v4 { 198.51.100.0/24 }\n"
+        assert backend._plan is not None
+        (kept,) = backend._plan.policies
+        assert kept.drops == drop and kept.dests == route
         await backend.teardown()
 
     asyncio.run(scenario())
