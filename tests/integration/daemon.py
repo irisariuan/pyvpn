@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -147,18 +146,52 @@ class Daemon:
         return "\n".join(text[-lines:])
 
 
-def _clear_slice() -> None:
-    """Remove ``pyvpn.slice``; fail loudly if a process still holds it."""
-    for _ in range(100):
-        if not CGROUP_SLICE.exists():
-            return
+def _cgroups_below(path: Path) -> list[Path]:
+    """Every cgroup in ``path``, deepest first."""
+    groups = [path]
+    groups.extend(child for child in path.rglob("*") if child.is_dir())
+    return sorted(groups, key=lambda group: len(group.parts), reverse=True)
+
+
+def _empty_cgroup(path: Path, *, timeout: float = 5.0) -> None:
+    """Kill the processes in one cgroup and wait for ``cgroup.procs`` to empty."""
+    with contextlib.suppress(OSError):
+        (path / "cgroup.kill").write_text("1", encoding="ascii")
+    deadline = time.monotonic() + timeout
+    procs = path / "cgroup.procs"
+    while time.monotonic() < deadline:
         try:
-            shutil.rmtree(CGROUP_SLICE)
+            if not procs.read_text(encoding="ascii").strip():
+                return
+        except FileNotFoundError:
             return
-        except OSError:
-            time.sleep(0.05)
-    if CGROUP_SLICE.exists():
-        raise NetbedError(f"cannot remove {CGROUP_SLICE}; a process may still be attached")
+        time.sleep(0.02)
+    raise NetbedError(f"cgroup {path} still has processes; cannot remove it")
+
+
+def _remove_cgroups(path: Path) -> None:
+    """Remove a cgroup tree deepest first.
+
+    cgroupfs control files cannot be unlinked, so ``shutil.rmtree`` fails;
+    ``rmdir`` succeeds once the cgroup is empty. Product code removes cgroups
+    the same way (``apps/cgroups.py``).
+    """
+    for group in _cgroups_below(path):
+        try:
+            group.rmdir()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise NetbedError(f"cannot remove cgroup {group}: {exc}") from exc
+
+
+def _clear_slice() -> None:
+    """Remove ``pyvpn.slice``; fail loudly if a process is still attached."""
+    if not CGROUP_SLICE.exists():
+        return
+    for group in _cgroups_below(CGROUP_SLICE):
+        _empty_cgroup(group)
+    _remove_cgroups(CGROUP_SLICE)
 
 
 @contextlib.contextmanager
