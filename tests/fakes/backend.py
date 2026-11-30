@@ -30,7 +30,7 @@ class FakeBackend:
         self.plans.append(plan)
         self.installed = plan
 
-    async def add_to_set(self, dests: DestSet) -> None:
+    async def add_to_set(self, dests: DestSet, names: tuple[str, ...] = ()) -> None:
         if self.fail_add:
             raise RuntimeError("nft: set add failed")
         self.sets.append(dests)
