@@ -126,6 +126,7 @@ class ApiServer:
         self._mode = mode
         self._group = group
         self._gid: int | None = None
+        self._created_dir = False
         self._server: asyncio.Server | None = None
         self._inode: int | None = None
         self._clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
@@ -157,7 +158,16 @@ class ApiServer:
 
     async def start(self, *, start_serving: bool = True) -> None:
         self._resolve_access()
-        self.path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=True)
+        # Only a directory the daemon creates is the daemon's to narrow to
+        # 0750. A caller that already made the socket's parent (a test tmpdir,
+        # a custom --socket path) keeps whatever mode it chose, so an
+        # unprivileged client can still reach the socket.
+        try:
+            self.path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            self._created_dir = True
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISSOCK(self.path.lstat().st_mode):
                 raise RuntimeError(f"API socket path is occupied: {self.path}")
@@ -179,9 +189,10 @@ class ApiServer:
         self._apply_access()
 
     def _apply_access(self) -> None:
-        """Set the directory and socket modes; the socket's group when known."""
-        with contextlib.suppress(OSError):
-            os.chmod(self.path.parent, SOCKET_DIR_MODE)
+        """Set the socket's mode and group; narrow the parent only if we made it."""
+        if self._created_dir:
+            with contextlib.suppress(OSError):
+                os.chmod(self.path.parent, SOCKET_DIR_MODE)
         if self._gid is not None:
             with contextlib.suppress(OSError):
                 os.chown(self.path, -1, self._gid)

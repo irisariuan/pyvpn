@@ -54,16 +54,46 @@ def test_an_unknown_group_falls_back_to_world_writable(
         asyncio.run(server.close())
 
 
-def test_a_present_group_restricts_the_socket_and_its_directory(
+def test_a_present_group_restricts_the_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(server_module, "socket_group_id", lambda group="pyvpn": os.getgid())
     server = _start(tmp_path, group="pyvpn")
     try:
         assert _mode(server.path) == SOCKET_MODE
-        assert stat.S_IMODE(server.path.parent.stat().st_mode) == 0o750
         # The socket belongs to the daemon's group so a member can connect.
         assert server.path.stat().st_gid == os.getgid()
+    finally:
+        asyncio.run(server.close())
+
+
+def test_a_directory_the_daemon_creates_is_narrowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(server_module, "socket_group_id", lambda group="pyvpn": os.getgid())
+    server = _start(tmp_path, group="pyvpn")  # tmp_path/run does not exist yet
+    try:
+        assert stat.S_IMODE(server.path.parent.stat().st_mode) == 0o750
+    finally:
+        asyncio.run(server.close())
+
+
+def test_a_pre_existing_parent_keeps_its_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller-supplied socket dir is not the daemon's to narrow.
+
+    The netns end-to-end test hands the daemon a 0755 tmpdir so an unprivileged
+    client can reach the socket; narrowing it to 0750 locked that client out.
+    """
+    monkeypatch.setattr(server_module, "socket_group_id", lambda group="pyvpn": os.getgid())
+    parent = tmp_path / "run"
+    parent.mkdir(mode=0o755)
+    os.chmod(parent, 0o755)
+    server = _start(tmp_path, group="pyvpn")
+    try:
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+        assert _mode(server.path) == SOCKET_MODE  # the socket is still restricted
     finally:
         asyncio.run(server.close())
 
