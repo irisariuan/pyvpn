@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import types
 from collections.abc import AsyncIterator
@@ -30,8 +31,10 @@ from pyvpn.daemon.main import (
     ProcessWatcherRunner,
     build_daemon,
     load_backend,
+    serve,
 )
 from pyvpn.daemon.server import PeerCred
+from pyvpn.match.policy import RuleConfigError
 from pyvpn.platform.linux.backend import LinuxBackend
 from pyvpn.targets.watcher import InterfaceSnapshot
 from tests.routing._fakes import FakeNetlink as FakeRouteNetlink
@@ -474,3 +477,30 @@ async def test_process_watcher_failure_shows_in_status(
     finally:
         await assembly.daemon.stop()
         await assembly.close()
+
+
+class _RefusingDaemon:
+    """A daemon whose startup refuses the rule set, as ``build_matcher`` does."""
+
+    async def start(self) -> None:
+        raise RuleConfigError("cannot activate destination rules:\n  policy 'x': bad")
+
+    async def stop(self) -> None:
+        pass
+
+    async def wait_stopped(self) -> None:
+        pass
+
+
+class _RefusingAssembly:
+    daemon = _RefusingDaemon()
+    asn_cache = None
+
+    async def close(self) -> None:
+        pass
+
+
+async def test_serve_reports_a_refused_rule_set_cleanly(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.ERROR, logger="pyvpn.daemon"):
+        assert await serve(_RefusingAssembly()) == 1  # type: ignore[arg-type]
+    assert "cannot start: cannot activate destination rules" in caplog.text
