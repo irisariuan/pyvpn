@@ -103,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     desktop = commands.add_parser("desktop", help="render or write a desktop policy launcher")
     desktop.add_argument("--policy", required=True, help="policy name")
+    desktop.add_argument(
+        "--config",
+        default=None,
+        help="configuration JSON path, to warn when the policy is not defined",
+    )
     desktop.add_argument("--scope", choices=("system", "user"), default="system")
     desktop.add_argument("--executable", default="/usr/bin/pyvpn")
     desktop.add_argument("--root", default=None, help="redirect absolute destinations for testing")
@@ -338,8 +343,26 @@ def _run_install(args: argparse.Namespace, as_json: bool) -> int:
     return 0
 
 
+def _unknown_policy(config_path: str | None, policy: str) -> str | None:
+    """Warn when the config can be read and does not define ``policy``.
+
+    Rendering a launcher before the config exists is legitimate, so a missing
+    or unreadable config is not an error here; a config that loads and simply
+    does not have this policy almost always means a typo, which would else
+    produce a launcher that silently does nothing useful.
+    """
+    try:
+        config = load_config(config_path)
+    except (ConfigFileError, ConfigError):
+        return None
+    if any(candidate.name == policy for candidate in config.policies):
+        return None
+    return f"policy {policy!r} is not defined in the configuration; the launcher will not work"
+
+
 def _run_desktop(args: argparse.Namespace, as_json: bool) -> int:
     content = render_desktop_file(args.policy, args.executable)
+    warning = _unknown_policy(args.config, args.policy)
     path = (
         Path(args.output)
         if args.output is not None
@@ -353,6 +376,8 @@ def _run_desktop(args: argparse.Namespace, as_json: bool) -> int:
         "path": str(path),
         "content": content,
     }
+    if warning is not None:
+        result["warning"] = warning
     if as_json:
         print_json(result)
     else:
@@ -361,6 +386,8 @@ def _run_desktop(args: argparse.Namespace, as_json: bool) -> int:
             print("written")
         else:
             sys.stdout.write(content)
+    if warning is not None:
+        print(f"pyvpn: {warning}", file=sys.stderr)
     return 0
 
 
