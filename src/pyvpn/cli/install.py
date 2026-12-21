@@ -91,12 +91,9 @@ def render_desktop_file(
     )
 
 
-def systemd_unit_path(scope: InstallScope = "system") -> Path:
-    """return the default unit destination for one install scope."""
-    if scope == "user":
-        config_home = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(config_home) if config_home else Path.home() / ".config"
-        return base / "systemd" / "user" / "pyvpn.service"
+def systemd_unit_path() -> Path:
+    """The system unit path. ``pyvpn-daemon`` needs root and cgroup v2, so a
+    systemd *user* unit cannot run it: there is no user-scope install."""
     return Path("/etc/systemd/system/pyvpn.service")
 
 
