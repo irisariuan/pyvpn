@@ -106,7 +106,9 @@ async def _watch() -> None:
     from pyvpn.platform.linux.netlink import NetlinkTargetWatcher
 
     target = Target(name="vpn", interface=VPN_IFACE, probe=True)
-    settings = Settings(probe_targets=(ENDPOINT,), probe_interval=0.2)
+    # The floor (MIN_PROBE_INTERVAL) is 1s, so the interval is the shortest the
+    # config permits; the harness still waits 10s per status line.
+    settings = Settings(probe_targets=(ENDPOINT,), probe_interval=1)
     async for statuses in NetlinkTargetWatcher((target,), settings=settings).statuses():
         print("up" if statuses["vpn"].usable else "down", flush=True)
 
