@@ -93,8 +93,12 @@ class _Connection:
         return result.get("result")
 
     def close(self) -> None:
-        self._stream.close()
-        self._sock.close()
+        # ``makefile`` keeps the stream's own reference to the fd; closing the
+        # socket first leaves the descriptor open until the stream is collected.
+        with contextlib.suppress(OSError):
+            self._stream.close()
+        with contextlib.suppress(OSError):
+            self._sock.close()
 
 
 def policy_isolation(
@@ -149,6 +153,9 @@ def run_isolated(
         previous = _forward_signals(pid, pidfd)
         try:
             try:
+                # No read deadline: the command may run for hours. The server
+                # keeps the connection open for the wait, so an idle socket
+                # must not be read as a dead daemon.
                 done = conn.request("wait_isolated", {"pid": pid}, timeout=None)
             except DaemonUnavailable as exc:
                 return _wait_without_daemon(pidfd, exc)
@@ -159,6 +166,8 @@ def run_isolated(
             if pidfd is not None:
                 os.close(pidfd)
     finally:
+        # ``_Connection.close`` releases the stream's fd and then the socket;
+        # both are closed on every path, including the early return above.
         conn.close()
     return 128 - code if code < 0 else code
 

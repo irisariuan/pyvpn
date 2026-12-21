@@ -13,6 +13,35 @@ import pytest
 from pyvpn.apps.launcher import request_place_pid
 
 
+def test_connection_close_releases_both_descriptors(daemon_socket_path: Path) -> None:
+    """``makefile`` keeps its own reference to the fd: both must be closed."""
+    from pyvpn.apps.launcher import _Connection
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(daemon_socket_path))
+    server.listen(1)
+
+    def accept_once() -> None:
+        with server:
+            conn, _ = server.accept()
+            with conn:
+                conn.makefile("rb").readline()  # one request, no reply needed
+        server.close()
+
+    thread = threading.Thread(target=accept_once)
+    thread.start()
+    before = _open_fds()
+    conn = _Connection(daemon_socket_path, 2.0)
+    conn.close()
+    thread.join(timeout=2)
+    # The stream and the socket are two fds; closing only the socket leaks one.
+    assert _open_fds() <= before
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
 def test_launcher_sends_place_pid_request(daemon_socket_path: Path) -> None:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(daemon_socket_path))
