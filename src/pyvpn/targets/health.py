@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
@@ -34,6 +35,7 @@ PROBE_TIMEOUT = 3.0
 """Upper bound on one TCP connect; capped at the probe interval."""
 
 Sleep = Callable[[float], Awaitable[None]]
+Clock = Callable[[], float]
 
 
 @dataclass
@@ -89,6 +91,14 @@ class _StreamEnd:
     error: BaseException | None = None
 
 
+@dataclass(frozen=True)
+class _ProbeCrashed:
+    """A probe loop died with an exception; the supervisor must replace it."""
+
+    target: str
+    error: BaseException
+
+
 @dataclass
 class _Probed:
     """Probe bookkeeping for one target."""
@@ -132,6 +142,7 @@ class ProbingTargetWatcher:
         rise: int = PROBE_RISE,
         fall: int = PROBE_FALL,
         sleep: Sleep = asyncio.sleep,
+        clock: Clock = time.monotonic,
     ) -> None:
         if interval <= 0:
             raise ValueError("probe interval must be greater than zero")
@@ -144,11 +155,12 @@ class ProbingTargetWatcher:
         self._rise = rise
         self._fall = fall
         self._sleep = sleep
+        self._clock = clock
 
     async def statuses(self) -> AsyncIterator[dict[str, TargetStatus]]:
-        queue: asyncio.Queue[tuple[InterfaceSnapshot, ...] | _ProbeResult | _StreamEnd] = (
-            asyncio.Queue()
-        )
+        queue: asyncio.Queue[
+            tuple[InterfaceSnapshot, ...] | _ProbeResult | _ProbeCrashed | _StreamEnd
+        ] = asyncio.Queue()
         probed = {
             target.name: _Probed(ProbeHealth(self._rise, self._fall))
             for target in self._targets
@@ -164,13 +176,12 @@ class ProbingTargetWatcher:
             else:
                 queue.put_nowait(_StreamEnd())
 
-        tasks = [asyncio.create_task(pump(), name="targets:snapshots")]
-        tasks += [
-            asyncio.create_task(self._probe_loop(name, state, queue), name=f"targets:probe:{name}")
-            for name, state in probed.items()
-        ]
         snapshots: tuple[InterfaceSnapshot, ...] | None = None
         last: dict[str, TargetStatus] | None = None
+        pump_task = asyncio.create_task(pump(), name="targets:snapshots")
+        probe_tasks = {
+            name: self._start_probe(name, state, queue) for name, state in probed.items()
+        }
         try:
             while True:
                 item = await queue.get()
@@ -180,6 +191,13 @@ class ProbingTargetWatcher:
                     return
                 if isinstance(item, _ProbeResult):
                     self._record(probed[item.target], item)
+                elif isinstance(item, _ProbeCrashed):
+                    # Fail closed: a dead loop must not leave the target up
+                    # on its last result. Reset and replace the loop.
+                    state = probed[item.target]
+                    state.generation += 1
+                    state.health.reset()
+                    probe_tasks[item.target] = self._start_probe(item.target, state, queue)
                 else:
                     snapshots = item
                     self._track_links(probed, snapshots)
@@ -197,11 +215,42 @@ class ProbingTargetWatcher:
                     last = statuses
                     yield statuses
         finally:
+            tasks = [pump_task, *probe_tasks.values()]
             for task in tasks:
                 task.cancel()
             for task in tasks:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+
+    def _start_probe(
+        self,
+        name: str,
+        state: _Probed,
+        queue: asyncio.Queue[
+            tuple[InterfaceSnapshot, ...] | _ProbeResult | _ProbeCrashed | _StreamEnd
+        ],
+    ) -> asyncio.Task[None]:
+        """Run one target's probe loop and report an unexpected exit.
+
+        ``_probe_loop`` never returns, so any completion other than
+        cancellation means the loop died. The supervisor must know: a dead
+        loop leaves the target on its last result, which could be ``up``.
+        """
+        task = asyncio.create_task(
+            self._probe_loop(name, state, queue), name=f"targets:probe:{name}"
+        )
+
+        def report(done: asyncio.Task[None]) -> None:
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is None:
+                error = RuntimeError("probe loop exited unexpectedly")
+            log.error("target %r probe loop crashed; restarting", name, exc_info=error)
+            queue.put_nowait(_ProbeCrashed(name, error))
+
+        task.add_done_callback(report)
+        return task
 
     def _track_links(
         self, probed: dict[str, _Probed], snapshots: tuple[InterfaceSnapshot, ...]
@@ -241,7 +290,9 @@ class ProbingTargetWatcher:
         self,
         name: str,
         state: _Probed,
-        queue: asyncio.Queue[tuple[InterfaceSnapshot, ...] | _ProbeResult | _StreamEnd],
+        queue: asyncio.Queue[
+            tuple[InterfaceSnapshot, ...] | _ProbeResult | _ProbeCrashed | _StreamEnd
+        ],
     ) -> None:
         while True:
             state.wake.clear()
@@ -249,19 +300,24 @@ class ProbingTargetWatcher:
             if interface is None:
                 await state.wake.wait()
                 continue
+            # The interval is the period of the cycle, not a sleep after the
+            # probe: start the clock before probing so a slow connect does not
+            # stretch the cadence.
+            deadline = self._clock() + self._interval
             try:
                 ok = await probe_target(interface, self._endpoints, self._connect, self._timeout)
             except Exception:
-                log.exception("target %r: probe raised; counting it as failed", name)
+                log.exception("target %r: probe raised; counting as failed", name)
                 ok = False
             queue.put_nowait(_ProbeResult(name, generation, ok))
             if state.wake.is_set():
-                continue  # the interface changed while probing: probe again now
-            await self._wait(state.wake)
+                continue  # the interface changed while probing: probe again
+            await self._wait(state.wake, deadline)
 
-    async def _wait(self, wake: asyncio.Event) -> None:
-        """Sleep one interval, or less if ``wake`` is set."""
-        sleeper = asyncio.ensure_future(self._sleep(self._interval))
+    async def _wait(self, wake: asyncio.Event, deadline: float) -> None:
+        """Sleep until ``deadline``, or until ``wake`` is set."""
+        remaining = max(0.0, deadline - self._clock())
+        sleeper = asyncio.ensure_future(self._sleep(remaining))
         waker = asyncio.ensure_future(wake.wait())
         try:
             await asyncio.wait((sleeper, waker), return_when=asyncio.FIRST_COMPLETED)
