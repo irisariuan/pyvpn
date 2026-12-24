@@ -77,7 +77,7 @@ def test_render_desktop_file_rejects_control_characters(control: str) -> None:
 
 
 def test_default_install_paths() -> None:
-    assert systemd_unit_path("system") == Path("/etc/systemd/system/pyvpn.service")
+    assert systemd_unit_path() == Path("/etc/systemd/system/pyvpn.service")
     assert desktop_file_path("Japan browsing", "system") == Path(
         "/usr/share/applications/pyvpn-japan-browsing.desktop"
     )
@@ -107,7 +107,7 @@ def no_daemon_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.usefixtures("no_daemon_on_path")
 def test_install_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["install", "--scope", "system", "--root", str(tmp_path)]) == 0
+    assert main(["install", "--root", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     assert "ExecStart=/usr/bin/pyvpn-daemon" in output
     assert not (tmp_path / "etc/systemd/system/pyvpn.service").exists()
@@ -119,8 +119,6 @@ def test_install_write(tmp_path: Path) -> None:
         main(
             [
                 "install",
-                "--scope",
-                "system",
                 "--root",
                 str(tmp_path),
                 "--write",
@@ -130,6 +128,14 @@ def test_install_write(tmp_path: Path) -> None:
     )
     path = tmp_path / "etc/systemd/system/pyvpn.service"
     assert "ExecStart=/usr/bin/pyvpn-daemon" in path.read_text(encoding="utf-8")
+
+
+def test_install_rejects_a_user_scope(tmp_path: Path) -> None:
+    # The daemon needs root and cgroup v2, so a user unit cannot work; the flag
+    # is gone rather than emitting a unit that never starts.
+    with pytest.raises(SystemExit) as excinfo:
+        main(["install", "--scope", "user", "--root", str(tmp_path)])
+    assert excinfo.value.code == 2
 
 
 def test_install_defaults_to_the_installed_daemon(
