@@ -16,6 +16,15 @@ dependencies = [
     "dnspython>=2.6",
 ]
 
+# The PyPI page renders these; without them the published METADATA carries no
+# homepage, repository or issue-tracker link at all.
+[project.urls]
+Homepage = "https://github.com/irisariuan/pyvpn"
+Repository = "https://github.com/irisariuan/pyvpn"
+Issues = "https://github.com/irisariuan/pyvpn/issues"
+Changelog = "https://github.com/irisariuan/pyvpn/releases"
+Documentation = "https://github.com/irisariuan/pyvpn/blob/main/docs/usage.md"
+
 [project.optional-dependencies]
 doh = ["aiohttp>=3.12"]
 # Linear-time matching for rule regexes and wildcards (match/pattern.py);

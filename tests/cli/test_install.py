@@ -160,3 +160,92 @@ def test_desktop_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     output = capsys.readouterr().out
     assert '"written": false' in output
     assert "pyvpn-Japan" not in output
+
+
+def _config_with_policies(tmp_path: Path, *names: str) -> Path:
+    import json
+
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "targets": [{"name": "jp", "interface": "wg-jp"}],
+                "policies": [
+                    # A policy needs 'apps' to place anything; the loader
+                    # rejects one without a binding.
+                    {"name": name, "targets": ["jp"], "on_down": "block", "apps": [{"name": "x"}]}
+                    for name in names
+                ],
+            }
+        )
+    )
+    return path
+
+
+def test_desktop_warns_when_the_policy_is_not_in_the_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config_with_policies(tmp_path, "Japan")
+    code = main(
+        [
+            "--json",
+            "desktop",
+            "--policy",
+            "Jappan",
+            "--config",
+            str(config),
+            "--root",
+            str(tmp_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0  # a typo is worth a warning, not a refused launcher
+    assert '"warning"' in captured.out
+    assert "not defined in the configuration" in captured.out
+    assert "not defined in the configuration" in captured.err
+
+
+def test_desktop_stays_quiet_when_the_policy_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _config_with_policies(tmp_path, "Japan")
+    code = main(
+        [
+            "--json",
+            "desktop",
+            "--policy",
+            "Japan",
+            "--config",
+            str(config),
+            "--root",
+            str(tmp_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert '"warning"' not in captured.out
+    assert "not defined" not in captured.err
+
+
+def test_desktop_ignores_a_missing_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Rendering before the config exists is legitimate: no config, no warning.
+    missing = tmp_path / "absent.json"
+    code = main(
+        [
+            "--json",
+            "desktop",
+            "--policy",
+            "Japan",
+            "--config",
+            str(missing),
+            "--root",
+            str(tmp_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert '"warning"' not in captured.out
+    assert "not defined" not in captured.err
