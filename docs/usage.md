@@ -171,8 +171,12 @@ policies still apply to an excluded process.
   policy's `uid`/`user` app selectors stay in nftables, minus the excluded
   uids, so already-open sockets are covered. A non-uid exclusion (`exe`,
   `name`, `unit`, `flatpak`, `snap`) that overlaps a uid selector cannot be
-  enforced without catching the whole uid: the uid match stays and the
-  excluded program stays routed. `pyvpn test` warns about that.
+  enforced without catching the whole uid, so it is **refused**: the daemon
+  will not bind the policy and `pyvpn test` reports
+  `exclude_apps name: 'tor' cannot be combined with a uid/user app selector`.
+  Exclude by `uid` or `user` instead. Refusing beats applying half of it: a
+  warning would have left the excluded program routed on a configuration that
+  looked accepted.
   **Limit:** a process is never moved *out* of the policy. An excluded
   program started from something the policy already routes (a shell, your
   desktop session, `pyvpn run`) stays routed. Moving it out would let
@@ -496,6 +500,7 @@ The daemon refuses these, or they have no effect yet. Don't rely on them:
 |---|---|
 | snake's per-device rules (`session:`, `route:`, `drop[...]:`, `if:` with `then:`/`else:`) | Refused by the daemon; `pyvpn rules check` reports them. |
 | `exclude_apps` by `exe`, `name`, `unit`, `flatpak` or `snap` on a policy with only `domains` | Refused by the daemon and `pyvpn test`. Exclude by `uid` or `user` instead. |
+| `exclude_apps` by `exe`, `name`, `unit`, `flatpak` or `snap` combined with a `uid`/`user` app selector | Refused by the daemon and `pyvpn test`: the uid match cannot exclude a single program. Exclude by `uid` or `user` instead. |
 | `exclude_apps` for programs started from inside a policy with `apps` | They stay routed by the policy; exclusions only stop a process from being placed. `pyvpn test` warns. |
 
 ## Troubleshooting

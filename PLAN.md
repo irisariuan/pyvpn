@@ -350,10 +350,13 @@ selectors, the packet match. The watcher never places a process whose
 The app manager keeps the policy's `uid`/`user` selectors in nft
 `meta skuid`, minus the excluded uids, so already-open sockets stay
 covered. A non-uid exclusion (`exe`, `name`, `unit`, `flatpak`, `snap`)
-that overlaps a uid selector cannot be expressed as a raw uid match: the
-uid match stays in place and the excluded program inside that uid stays
-routed. `pyvpn test` warns about that partial enforcement
-(`apps.exclusions.exclusion_warnings`).
+that overlaps a uid selector cannot be expressed as a raw uid match without
+catching the whole uid, so the combination is **refused** rather than
+partially enforced: `apps.exclusions.unsupported_exclusions` reports it,
+the daemon will not bind the policy, and `pyvpn test` fails with an error
+pointing at `uid`/`user` instead. Applying part of an accepted-looking
+configuration would leave the excluded program routed under a policy the
+user believed was enforcing.
 The watcher **never moves a process out of** a policy cgroup it inherited
 (an excluded program started from an app already in the policy). Moving it
 out would grant an exemption by executable, and Linux keeps the cgroup
@@ -361,7 +364,9 @@ across `exec`. Whatever the process executes next would then run outside
 the policy, and its kill switch, until the watcher noticed, and nothing
 could revoke that exemption before the new program opens a socket. So
 such a process stays routed by the policy (fail closed). `pyvpn test`
-warns about this partial enforcement (`apps.exclusions.exclusion_warnings`).
+warns about this (`apps.exclusions.exclusion_warnings`): unlike the
+refused uid-overlap combination above, this one is a documented boundary,
+not a half-applied configuration.
 It can be lifted together with the deferred `exe`/`name` exemptions below.
 
 Exclusions on a policy with destination rules and no apps (an
