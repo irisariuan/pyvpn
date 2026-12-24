@@ -219,7 +219,8 @@ async def test_probed_target_follows_probes_with_hysteresis() -> None:
 
     ticks.tick()
     await until(lambda: run.usable() == [False, True, False, True])
-    assert ticks.intervals and set(ticks.intervals) == {15.0}
+    # The sleep is the remainder of the interval, so it never exceeds it.
+    assert ticks.intervals and all(14.9 < interval <= 15.0 for interval in ticks.intervals)
     await run.stop()
 
 
@@ -371,6 +372,57 @@ async def test_a_raising_connector_counts_as_a_failure() -> None:
     await settle()
     assert run.usable() == [False]
     await run.stop()
+
+
+@_async
+async def test_the_interval_is_measured_from_the_start_of_the_cycle() -> None:
+    target = Target(name="vpn", interface="wg0", probe=True)
+    snapshots, ticks = Snapshots(), Ticks()
+    now = [0.0]
+
+    def slow(interface: str, host: str, port: int, timeout: float) -> bool:
+        now[0] += 4.0  # the connect takes 4s of the 15s interval
+        return True
+
+    run = Run(_watcher((target,), snapshots, slow, ticks, clock=lambda: now[0]))
+    snapshots.push(_snap())
+    await until(lambda: len(ticks.intervals) == 1)
+    # The sleep is the remainder of the interval, not the whole interval.
+    assert ticks.intervals == [11.0]
+    await run.stop()
+
+
+def test_a_crashed_probe_loop_is_restarted_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        target = Target(name="vpn", interface="wg0", probe=True)
+        snapshots, connect, ticks = Snapshots(), Connector(ok=True), Ticks()
+        original = ProbingTargetWatcher._probe_loop
+        starts: list[str] = []
+
+        async def flaky(
+            self: ProbingTargetWatcher,
+            name: str,
+            state: Any,
+            queue: Any,
+        ) -> None:
+            starts.append(name)
+            if len(starts) == 1:
+                raise RuntimeError("probe loop bug")
+            await original(self, name, state, queue)
+
+        monkeypatch.setattr(ProbingTargetWatcher, "_probe_loop", flaky)
+        run = Run(_watcher((target,), snapshots, connect, ticks))
+        snapshots.push(_snap())
+        await until(lambda: len(starts) >= 2)
+        # The replacement loop probes and the target recovers, so the crash
+        # neither stopped probing nor left a stale "up" behind.
+        await until(lambda: run.usable()[-1:] == [True])
+        assert connect.calls
+        await run.stop()
+
+    asyncio.run(scenario())
 
 
 @_async

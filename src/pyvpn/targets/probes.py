@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 from collections.abc import Callable, Sequence
+
+log = logging.getLogger(__name__)
 
 Connector = Callable[[str, str, int, float], bool]
 """``connect(interface, host, port, timeout)``: whether a TCP connect bound to
@@ -51,8 +54,19 @@ async def probe_target(
     blocked.
     """
 
+    first_error: BaseException | None = None
     for endpoint in endpoints:
+        # A malformed endpoint is a configuration error, not a failed probe.
         host, port = parse_probe(endpoint)
-        if await asyncio.to_thread(connect, interface, host, port, timeout):
-            return True
+        try:
+            if await asyncio.to_thread(connect, interface, host, port, timeout):
+                return True
+        except Exception as exc:
+            # One unreachable endpoint must not hide the rest: a target is
+            # reachable when any endpoint answers.
+            if first_error is None:
+                first_error = exc
+            log.debug("probe endpoint %r through %s failed: %s", endpoint, interface, exc)
+    if first_error is not None:
+        log.warning("probe through %s failed: %s", interface, first_error)
     return False
