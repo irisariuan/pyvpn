@@ -609,7 +609,13 @@ class NetnsManager:
         if ns not in names:
             if have_host:
                 # The pair is back in the host namespace: a leftover whose
-                # namespace is gone. Rebuild it rather than wedging the apply.
+                # namespace is gone. Rebuild it rather than wedging the apply,
+                # but only when the host link is provably the one pyvpn made.
+                if not self._owns_host_link(pid):
+                    raise NetnsError(
+                        f"{host} exists but {ns} does not and the link is not marked as "
+                        "pyvpn's; refusing to delete it"
+                    )
                 log.warning("deleting leftover %s: its namespace %s is gone", host, ns)
                 await self._delete_pair(host)
                 have_host = False
@@ -684,16 +690,29 @@ class NetnsManager:
         """Delete a veth pair by its host end (the peer goes with it)."""
         await self._sys.run(["ip", "link", "del", "dev", host])
 
+    def _owns_host_link(self, pid: int) -> bool:
+        """Whether the host end ``pyvpn-h<id>`` is the link pyvpn created.
+
+        The marker records the ifindex of that link; a foreign interface that
+        merely reuses the name has a different one, and a replaced link too.
+        Without a marker there is no proof, so the link is never touched.
+        """
+        marker = self._markers().get(pid)
+        if marker is None or marker.veth != netns_host_veth(pid):
+            return False
+        return self._sys.ifindex(marker.veth) == marker.ifindex
+
     async def _owns_policy(self, pid: int) -> bool:
         """Whether the namespace/veth for ``pid`` may be deleted as pyvpn's.
 
-        A matching marker or a peer inside the namespace is proof. A veth
-        whose namespace is already gone is a leftover of ours; a namespace
-        that is not ours is left alone.
+        With the namespace present, a matching marker or a peer inside it is
+        proof. With the namespace gone, the host link must still match the
+        marker's ifindex: a leftover of ours qualifies, a foreign interface
+        that happens to be called ``pyvpn-h<id>`` does not.
         """
         ns = policy_netns(pid, self._prefix)
         if ns not in self._sys.netns_names():
-            return True
+            return self._owns_host_link(pid)
         return await self._owned(pid, ns, self._markers().get(pid))
 
     async def activate(self, plan: RoutingPlan) -> None:

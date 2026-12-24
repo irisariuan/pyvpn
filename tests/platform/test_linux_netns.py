@@ -378,6 +378,78 @@ async def test_a_foreign_namespace_is_not_deleted(tmp_path: Path) -> None:
     assert "pyvpn-p7" in sys_.namespaces
 
 
+async def test_a_foreign_host_link_is_never_deleted(tmp_path: Path) -> None:
+    """A link that merely uses our name, with no namespace and no marker.
+
+    The namespace for policy 3 is gone but someone else's interface is called
+    ``pyvpn-h3``. There is no ownership proof, so prepare must refuse rather
+    than delete it.
+    """
+    sys_ = FakeSystem()
+    sys_.link_set.add("pyvpn-h3")
+    netns = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match="refusing to delete it"):
+        await netns.prepare(RoutingPlan((plan(3),)))
+    assert "pyvpn-h3" in sys_.link_set
+    assert "ip link del dev pyvpn-h3" not in sys_.log
+
+
+async def test_a_replaced_host_link_is_never_deleted(tmp_path: Path) -> None:
+    """The marker proves the namespace, but the host link was replaced.
+
+    ``marker.ifindex`` no longer matches the live ``pyvpn-h4``, so the link is
+    foreign even though the namespace inode is still ours.
+    """
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(4),))
+    await first.prepare(p)
+    await first.activate(p)
+    marker = json.loads((tmp_path / "run" / "netns.json").read_text())["namespaces"]["4"]
+    # A different interface takes the old index, and pyvpn-h4 is re-created
+    # under the same name with a new one.
+    sys_.link_set.discard("pyvpn-h4")
+    sys_.host_peer.pop("pyvpn-h4", None)
+    sys_.link_set.add("aaa-first")  # sorts before pyvpn-h4: its index shifts
+    sys_.link_set.add("pyvpn-h4")
+    sys_.namespaces.discard("pyvpn-p4")
+    sys_.peers.pop("pyvpn-p4", None)
+    sys_.inodes["pyvpn-p4"] = (1, 404)  # the namespace was re-created too
+    sys_.namespaces.add("pyvpn-p4")
+    sys_.log.clear()
+    assert sys_.ifindex("pyvpn-h4") != marker["ifindex"]
+    second = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match=r"refusing to (touch|delete) it"):
+        await second.prepare(p)
+    assert "ip link del dev pyvpn-h4" not in sys_.log
+    assert "pyvpn-h4" in sys_.link_set
+
+
+async def test_a_leftover_pair_with_a_matching_marker_is_deleted(tmp_path: Path) -> None:
+    """The legitimate case: our own pair, namespace gone, marker intact."""
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(5),))
+    await first.prepare(p)
+    await first.activate(p)
+    sys_.namespaces.discard("pyvpn-p5")  # the namespace vanished, pair survived
+    sys_.peers.pop("pyvpn-p5", None)
+    sys_.log.clear()
+    second = manager(tmp_path, sys_)
+    await second.prepare(p)
+    assert "ip link del dev pyvpn-h5" in sys_.log
+
+
+async def test_a_stale_pair_without_a_marker_is_left_alone(tmp_path: Path) -> None:
+    """An upgrade from a version that wrote no marker: no proof, no deletion."""
+    sys_ = FakeSystem()
+    sys_.link_set.add("pyvpn-h6")
+    netns = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match="refusing to delete it"):
+        await netns.prepare(RoutingPlan((plan(6),)))
+    assert "ip link del dev pyvpn-h6" not in sys_.log
+
+
 async def test_a_recreated_namespace_rebuilds_the_pair(tmp_path: Path) -> None:
     sys_ = FakeSystem()
     first = manager(tmp_path, sys_)
