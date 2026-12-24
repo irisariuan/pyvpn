@@ -189,13 +189,19 @@ class ApiServer:
         self._apply_access()
 
     def _apply_access(self) -> None:
-        """Set the socket's mode and group; narrow the parent only if we made it."""
+        """Set the socket's group and mode; the parent too when we created it."""
+        if self._created_dir and self._gid is not None:
+            # 0750 alone is not enough: members also need the directory to be
+            # theirs to traverse it.
+            with contextlib.suppress(OSError):
+                os.chown(self.path.parent, -1, self._gid)
         if self._created_dir:
             with contextlib.suppress(OSError):
                 os.chmod(self.path.parent, SOCKET_DIR_MODE)
         if self._gid is not None:
-            with contextlib.suppress(OSError):
-                os.chown(self.path, -1, self._gid)
+            # A failed chown must be reported: mode 0660 on the wrong group
+            # locks out every intended client, and suppressing it hid that.
+            os.chown(self.path, -1, self._gid)
         os.chmod(self.path, self.mode)
 
     async def serve(self) -> None:

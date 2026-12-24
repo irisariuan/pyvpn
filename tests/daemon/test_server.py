@@ -119,3 +119,31 @@ def test_an_explicit_mode_still_wins_for_tests(tmp_path: Path) -> None:
         assert _mode(server.path) == 0o600
     finally:
         asyncio.run(server.close())
+
+
+def test_a_directory_the_daemon_creates_belongs_to_the_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0750 is only traversable by members if the directory is theirs too."""
+    monkeypatch.setattr(server_module, "socket_group_id", lambda group="pyvpn": os.getgid())
+    server = _start(tmp_path, group="pyvpn")
+    try:
+        assert server.path.parent.stat().st_gid == os.getgid()
+    finally:
+        asyncio.run(server.close())
+
+
+def test_a_failed_socket_chown_is_not_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0660 on the wrong group locks every intended client out silently."""
+    monkeypatch.setattr(server_module, "socket_group_id", lambda group="pyvpn": os.getgid())
+
+    def refuse(path: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError("chown: operation not permitted")
+
+    monkeypatch.setattr(server_module.os, "chown", refuse)
+    socket_path = tmp_path / "run" / "pyvpn.sock"
+    server = ApiServer(socket_path, _handler, group="pyvpn")
+    with pytest.raises(PermissionError, match="operation not permitted"):
+        asyncio.run(server.start())

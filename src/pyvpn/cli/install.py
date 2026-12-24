@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import grp
 import os
 import stat
+import subprocess
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
@@ -16,6 +18,10 @@ class InstallError(RuntimeError):
 
 
 InstallScope = Literal["system", "user"]
+
+# The group that may talk to the daemon socket. ``ApiServer`` creates the
+# socket 0660 owned by this group; without it the socket falls back to 0666.
+SOCKET_GROUP = "pyvpn"
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,10 @@ def render_systemd_unit(exec_start: str = "/usr/bin/pyvpn-daemon") -> str:
         "\n"
         "[Service]\n"
         "Type=simple\n"
+        # The daemon chowns its socket to this group; it cannot unless it is a
+        # member. Without the line the socket belongs to root:root and only
+        # root can connect.
+        f"SupplementaryGroups={SOCKET_GROUP}\n"
         f"ExecStart={rendered_exec}\n"
         "Restart=on-failure\n"
         "\n"
@@ -89,6 +99,34 @@ def render_desktop_file(
         "Terminal=true\n"
         "Categories=Network;\n"
     )
+
+
+def ensure_socket_group(group: str = SOCKET_GROUP) -> bool:
+    """Create the daemon's socket group if it is missing; True when created.
+
+    Idempotent on purpose: ``pyvpn install --write`` is safe to re-run, and a
+    group that already exists keeps its members. Raises when the group cannot
+    be created, because installing without it silently leaves the socket at
+    the documented 0666 fallback.
+    """
+    if _group_exists(group):
+        return False
+    try:
+        subprocess.run(["groupadd", "--system", group], check=True, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise InstallError(f"cannot create the {group} group: groupadd not found") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip() or f"exit {exc.returncode}"
+        raise InstallError(f"cannot create the {group} group: {detail}") from exc
+    return True
+
+
+def _group_exists(group: str) -> bool:
+    try:
+        grp.getgrnam(group)
+    except KeyError:
+        return False
+    return True
 
 
 def systemd_unit_path(scope: InstallScope = "system") -> Path:
