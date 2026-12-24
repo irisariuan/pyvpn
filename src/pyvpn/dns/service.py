@@ -15,7 +15,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
-from typing import Protocol, cast, runtime_checkable
+from typing import cast
 
 import dns.exception
 import dns.flags
@@ -34,7 +34,13 @@ from dns.rrset import RRset
 from pyvpn.constants import STATE_DIR
 from pyvpn.dns.aliases import AliasKey, AliasRows, AliasStore, DomainChain, Origins
 from pyvpn.dns.upstream import MAX_WIRE_SIZE, BoundUpstream
-from pyvpn.services import DestCallback, RuleMatcher
+from pyvpn.services import (
+    DestCallback,
+    Owner,
+    RuleMatcher,
+    ScopedMatcher,
+    decide_chain,
+)
 from pyvpn.state import DestSet, PolicyPlan
 
 log = logging.getLogger(__name__)
@@ -51,26 +57,6 @@ _ALIAS_PATH = Path(STATE_DIR) / "dns-aliases.sqlite3"
 
 Upstream = Callable[[PolicyPlan, dns.message.Message], Awaitable[dns.message.Message]]
 ClientAddress = tuple[str, int] | tuple[str, int, int, int]
-
-
-@runtime_checkable
-class _ChainMatcher(Protocol):
-    def match_chain(self, *domains: str) -> int | None: ...
-
-
-@runtime_checkable
-class _DecidingMatcher(Protocol):
-    def decide_chain(self, *domains: str) -> tuple[int, bool] | None: ...
-
-
-# (policy id, drop): which policy owns a name's addresses, and whether they
-# go into its drop set (a ``drop:`` rule) rather than its route set.
-_Owner = tuple[int, bool]
-
-
-@runtime_checkable
-class _ScopedMatcher(Protocol):
-    def scoped(self, policy_id: int) -> RuleMatcher: ...
 
 
 class PolicyDnsService:
@@ -161,37 +147,52 @@ class PolicyDnsService:
                 raise RuntimeError("DNS destination matching is unavailable")
             return
         matcher = self._matcher_factory()
-        if isinstance(matcher, _ScopedMatcher):
+        if isinstance(matcher, ScopedMatcher):
             matcher = matcher.scoped(plan.policy_id)
         prefixes = inherited or {(): float("inf")}
-        owners: dict[IPv4Network | IPv6Network, _Owner] = {}
+        owners: dict[IPv4Network | IPv6Network, Owner] = {}
+        # The daemon needs the name each address came from, so publication
+        # stays per name chain. The *effective* chain is published, prefix
+        # included: a standalone lookup of an alias reached from a selected
+        # name must carry the name that selected it, or a later reload cannot
+        # re-decide the address from the match that put it there.
+        chains: dict[IPv4Network | IPv6Network, DomainChain] = {}
         for path, addresses in paths.addresses.items():
-            winners = {_decide_chain(matcher, prefix + path) for prefix in prefixes}
+            chain_path: DomainChain = path
+            decisions: dict[Owner, DomainChain] = {}
+            for prefix in prefixes:
+                effective = prefix + path
+                owner = decide_chain(matcher, effective)
+                if owner is not None:
+                    decisions.setdefault(owner, effective)
             # The same question might be a direct lookup. A cached exclusion
             # must never remove a policy that protects the endpoint on its own.
-            if inherited and (direct := _decide_chain(matcher, path)) is not None:
-                winners.add(direct)
-            winners.discard(None)
-            if len(winners) > 1:
+            if inherited and (direct := decide_chain(matcher, path)) is not None:
+                decisions.setdefault(direct, chain_path)
+            if len(decisions) > 1:
                 raise RuntimeError("shared DNS alias has conflicting routing policies")
-            if not winners:
+            if not decisions:
                 continue
-            winner = winners.pop()
-            assert winner is not None
+            ((winner, published_chain),) = decisions.items()
             for address in addresses:
                 if owners.setdefault(address, winner) != winner:
                     raise RuntimeError("shared DNS address has conflicting routing policies")
-        for policy_id, drop in sorted(set(owners.values())):
+                chains.setdefault(address, published_chain)
+        groups: dict[tuple[Owner, DomainChain], list[IPv4Network | IPv6Network]] = defaultdict(list)
+        for address, owner in owners.items():
+            groups[owner, chains[address]].append(address)
+        for (owner, names), mine in sorted(groups.items()):
             if self._callback is None:
                 raise RuntimeError("DNS destination publication is unavailable")
-            mine = [a for a, owner in owners.items() if owner == (policy_id, drop)]
+            policy_id, drop = owner
             await self._callback(
                 DestSet(
                     policy_id,
                     frozenset(a for a in mine if isinstance(a, IPv4Network)),
                     frozenset(a for a in mine if isinstance(a, IPv6Network)),
                     drop,
-                )
+                ),
+                names,
             )
 
         # Even an unmatched prefix can contain an exclusion for the next hop.
@@ -200,7 +201,7 @@ class PolicyDnsService:
         rows: AliasRows = {}
         now = time.monotonic()
         for path, ttl in paths.aliases.items():
-            if inherited and _decide_chain(matcher, path) is not None:
+            if inherited and decide_chain(matcher, path) is not None:
                 # A standalone protected lookup can itself return another alias.
                 rows[path[-1], path[:-1]] = now + ttl
             for prefix, parent_expires in prefixes.items():
@@ -449,22 +450,6 @@ def _narrow_dname(query: dns.message.Message, response: dns.message.Message) -> 
 
 def _domain(name: dns.name.Name) -> str:
     return name.canonicalize().to_text(omit_final_dot=True)
-
-
-def _decide_chain(matcher: RuleMatcher, domains: DomainChain) -> _Owner | None:
-    """The owner of a chain's addresses; a ``drop:`` match counts as one."""
-    if isinstance(matcher, _DecidingMatcher):
-        return matcher.decide_chain(*domains)
-    policy_id = _match_chain(matcher, domains)
-    return None if policy_id is None else (policy_id, False)
-
-
-def _match_chain(matcher: RuleMatcher, domains: DomainChain) -> int | None:
-    if isinstance(matcher, _ChainMatcher):
-        return matcher.match_chain(*domains)
-    # Phase 0 matchers can compare individual names. Policy IDs follow config order.
-    matches = (matcher.match(domain) for domain in domains)
-    return min((policy_id for policy_id in matches if policy_id is not None), default=None)
 
 
 @dataclass

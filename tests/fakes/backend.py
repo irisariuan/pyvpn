@@ -14,6 +14,8 @@ class FakeBackend:
         self.netns = netns
         self.plans: list[RoutingPlan] = []
         self.sets: list[DestSet] = []
+        # The name chain each publication carried, in the same order.
+        self.names: list[tuple[str, ...]] = []
         self.teardowns = 0
         self.fail_apply = 0
         self.fail_add = False
@@ -30,10 +32,11 @@ class FakeBackend:
         self.plans.append(plan)
         self.installed = plan
 
-    async def add_to_set(self, dests: DestSet) -> None:
+    async def add_to_set(self, dests: DestSet, names: tuple[str, ...] = ()) -> None:
         if self.fail_add:
             raise RuntimeError("nft: set add failed")
         self.sets.append(dests)
+        self.names.append(names)
 
     async def teardown(self) -> None:
         self.teardowns += 1

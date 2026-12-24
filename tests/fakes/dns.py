@@ -21,7 +21,7 @@ class FakeDnsService:
     def on_answer(self, cb: DestCallback) -> None:
         self._cb = cb
 
-    async def answer(self, dests: DestSet) -> None:
+    async def answer(self, dests: DestSet, names: tuple[str, ...] = ()) -> None:
         """Simulate a stub resolving a name: the callback runs before the reply."""
         assert self._cb is not None, "on_answer was not registered"
-        await self._cb(dests)
+        await self._cb(dests, names)
