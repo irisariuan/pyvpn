@@ -84,7 +84,10 @@ def _check_root_owned(fd: int, path: Path) -> None:
 def _read_config(path: Path) -> str:
     """read the config through one fd so the permission check cannot be raced."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        # ``O_NONBLOCK`` so a configured path that is a FIFO cannot hang startup
+        # or reload waiting for a writer; the type check below then refuses it.
+        # ``O_CLOEXEC`` keeps the descriptor out of the daemon's children.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError as exc:
         raise ConfigFileError(f"configuration file not found: {path}") from exc
     except PermissionError as exc:
@@ -92,7 +95,12 @@ def _read_config(path: Path) -> str:
     except OSError as exc:
         raise ConfigFileError(f"cannot read configuration file: {path}: {exc}") from exc
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ConfigFileError(f"configuration file is not a regular file: {path}")
         _check_root_owned(fd, path)
+        # A regular file, so O_NONBLOCK has no effect on reading; clear it
+        # anyway so the read behaves exactly as before.
+        os.set_blocking(fd, True)
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             fd = -1
             return handle.read()

@@ -100,6 +100,50 @@ def test_load_config_refuses_non_root_owned_file_when_root(
         load_config(path)
 
 
+def test_load_config_refuses_a_fifo_without_blocking(tmp_path: Path) -> None:
+    """A FIFO path must be refused, not waited on.
+
+    ``open(2)`` on a FIFO blocks until a writer appears, which would hang
+    startup and reload; the loader opens non-blocking and rejects the type.
+    """
+    path = tmp_path / "config.json"
+    os.mkfifo(path)
+    # No writer: a blocking open would never return, so this test hanging is
+    # itself the failure mode being ruled out.
+    with pytest.raises(ConfigFileError, match="not a regular file"):
+        load_config(path)
+
+
+def test_load_config_refuses_a_directory(tmp_path: Path) -> None:
+    with pytest.raises(ConfigFileError, match="not a regular file"):
+        load_config(tmp_path)
+
+
+def test_a_regular_file_is_read_with_blocking_io(tmp_path: Path) -> None:
+    """O_NONBLOCK is cleared before reading, so a regular file behaves as before."""
+    path = tmp_path / "config.json"
+    path.write_text(VALID_CONFIG, encoding="utf-8")
+    assert load_config(path).policy_id("Japan") == 1
+
+
+def test_the_opened_descriptor_is_close_on_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The config fd must not leak into processes the daemon starts."""
+    seen: list[int] = []
+    real_open = os.open
+
+    def recording_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        seen.append(flags)
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    path = tmp_path / "config.json"
+    path.write_text(VALID_CONFIG, encoding="utf-8")
+    monkeypatch.setattr(os, "open", recording_open)
+    load_config(path)
+    assert seen and all(flag & os.O_NONBLOCK and flag & os.O_CLOEXEC for flag in seen)
+
+
 def test_load_config_accepts_root_owned_file_when_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
