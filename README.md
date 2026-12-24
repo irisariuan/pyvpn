@@ -92,7 +92,7 @@ The full schema is in
 Check a config before using it:
 
 ```bash
-pyvpn test /etc/pyvpn/config.json     # prints "ok" or a failure (the list of problems is still missing)
+pyvpn test /etc/pyvpn/config.json     # check a config: lists every problem it finds
 pyvpn policy --config /etc/pyvpn/config.json
 ```
 
@@ -122,6 +122,9 @@ pyvpn apps                                 # policy bindings by cgroup and UID
 pyvpn audit                                # what each policy does and does not protect
 pyvpn reload                               # re-read the config
 pyvpn disable                              # remove all pyvpn rules and routes
+pyvpn enable                               # install them again after disable
+pyvpn asn status                           # ASN prefix cache: state and age
+pyvpn asn refresh                          # fetch prefixes for the config's asn: rules
 ```
 
 Add `--json` before the command (`pyvpn --json status`) for machine-readable
