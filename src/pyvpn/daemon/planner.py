@@ -19,6 +19,7 @@ Fail-closed rules:
 from __future__ import annotations
 
 from collections.abc import Mapping
+from ipaddress import IPv4Address, IPv6Address
 
 from pyvpn.config.models import Config, Policy
 from pyvpn.constants import dns_stub_port, policy_mark, policy_rule_pref, policy_table
@@ -61,8 +62,11 @@ def plan_policy(
         gateway = st.gateway
         if gateway is None:
             cfg = next(t for t in config.targets if t.name == name)
-            if cfg.gateway not in (None, "auto"):
-                gateway = cfg.gateway  # type: ignore[assignment]
+            # ``Target.gateway`` is ``"auto" | IPvAnyAddress | None``. Only a
+            # literal address is a usable fallback here; ``"auto"`` must be
+            # discovered from the interface, so it stays unresolved.
+            if isinstance(cfg.gateway, IPv4Address | IPv6Address):
+                gateway = cfg.gateway
         route, interface, target = "dev", st.interface, name
     else:
         gateway, interface, target = None, None, None
