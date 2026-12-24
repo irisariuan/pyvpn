@@ -348,6 +348,10 @@ async def test_stale_veth_from_a_crash_is_cut_off_at_startup(tmp_path: Path) -> 
     sys_.peers["pyvpn-p9"] = {"pyvpn-n9"}
     sys_.host_peer["pyvpn-h9"] = ("pyvpn-p9", "pyvpn-n9")
     sys_.sysctl["net/ipv4/conf/pyvpn-h9/forwarding"] = "1"
+    # A crash between create and mark leaves no marker. Cutting the stale link
+    # off still needs proof that it is ours: the peer inside the namespace is
+    # that signature, so record it the way a first run would.
+    manager(tmp_path, sys_)._mark(9)  # _mark is synchronous
     netns = manager(tmp_path, sys_)
     await netns.prepare(RoutingPlan())
     assert sys_.sysctl["net/ipv4/conf/pyvpn-h9/forwarding"] == "0"
@@ -423,6 +427,36 @@ async def test_a_replaced_host_link_is_never_deleted(tmp_path: Path) -> None:
         await second.prepare(p)
     assert "ip link del dev pyvpn-h4" not in sys_.log
     assert "pyvpn-h4" in sys_.link_set
+
+
+async def test_a_replaced_link_is_not_cut_off_either(tmp_path: Path) -> None:
+    """The inode alone must not authorise cutting a foreign link off.
+
+    Our namespace survives, its peer is gone from inside it, and the host link
+    that now carries the name is a replacement. Deleting it is refused, but
+    taking it *down* has to be refused too: the first branch of ``_owned``
+    used to return True on the inode match alone.
+    """
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(8),))
+    await first.prepare(p)
+    await first.activate(p)
+    marker = json.loads((tmp_path / "run" / "netns.json").read_text())["namespaces"]["8"]
+    # Our namespace stays; its peer disappears; a replacement link appears
+    # under the same name with a different index.
+    sys_.peers.pop("pyvpn-p8", None)
+    sys_.host_peer.pop("pyvpn-h8", None)
+    sys_.link_set.discard("pyvpn-h8")
+    sys_.link_set.add("aaa-shift")  # moves pyvpn-h8's index
+    sys_.link_set.add("pyvpn-h8")
+    sys_.log.clear()
+    assert sys_.ifindex("pyvpn-h8") != marker["ifindex"]
+    second = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match=r"refusing to (touch|delete) it"):
+        await second.prepare(p)
+    assert "ip link set dev pyvpn-h8 down" not in sys_.log
+    assert sys_.sysctl.get("net/ipv4/conf/pyvpn-h8/forwarding") != "0"
 
 
 async def test_a_leftover_pair_with_a_matching_marker_is_deleted(tmp_path: Path) -> None:

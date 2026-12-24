@@ -528,10 +528,12 @@ class NetnsManager:
     async def _owned(self, pid: int, ns: str, marker: _Namespace | None) -> bool:
         """Whether an existing namespace/veth is pyvpn's, not a foreign one.
 
-        The marker is authoritative when its inode still matches. Without a
-        marker (an upgrade from a version that did not write one, or a crash
-        between create and mark) the strict signature is the veth peer sitting
-        inside the namespace named ``pyvpn-p<id>``.
+        The namespace inode can only answer for the namespace. Decide the host
+        link separately with ``_owns_host_link``: the caller may cut that link
+        off or delete it, and a replacement carrying the same name has its own
+        interface index. Without a marker (an upgrade from a version that did
+        not write one, or a crash between create and mark) the strict signature
+        is the veth peer sitting inside the namespace named ``pyvpn-p<id>``.
         """
         inode = self._sys.stat(self.path(pid))
         if marker is not None and inode is not None and marker.inode == inode:
@@ -576,7 +578,11 @@ class NetnsManager:
         links = self._sys.links()
         for name in sorted(links):
             pid = veth_policy_id(name)
-            if pid is not None and pid not in wanted and await self._owns_policy(pid):
+            if pid is None or pid in wanted:
+                continue
+            # Cutting off is destructive too: the link must be provably ours,
+            # not just sit beside a namespace that is.
+            if await self._owns_policy(pid) and self._owns_host_link(pid):
                 await self._cut_off(name)
                 self._ready.pop(pid, None)
                 self._configured.discard(pid)
@@ -622,9 +628,10 @@ class NetnsManager:
             await self._sys.run(["ip", "netns", "add", ns])
             recreated = True
         elif have_host and not await self._peer_inside(ns, peer):
-            # The namespace was re-created but the old pair stayed on the
-            # host; its peer is not inside, so the pair must be rebuilt.
-            if not await self._owned(pid, ns, marker):
+            # The namespace and the host pair disagree. Both halves must be
+            # provably ours before the host link is deleted: the namespace by
+            # its marker (or the peer signature), the link by its ifindex.
+            if not await self._owned(pid, ns, marker) or not self._owns_host_link(pid):
                 raise NetnsError(
                     f"{ns} exists but its veth pair is not inside it; refusing to touch it"
                 )
