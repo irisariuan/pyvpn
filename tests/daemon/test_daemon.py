@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from dataclasses import asdict
 from ipaddress import IPv4Network
 from pathlib import Path
 from typing import Any
@@ -389,6 +390,41 @@ async def test_status_reports_not_installed_until_an_apply_succeeds(rig: Rig) ->
 
     await rig.daemon.handle("disable", {}, ROOT)
     assert [p.route for p in rig.daemon.status().policies] == ["not_installed"] * 3
+    await rig.daemon.stop()
+
+
+async def test_a_query_is_answered_while_a_reload_holds_the_install(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``status`` must not queue behind a reload.
+
+    A reload installs while holding the reconciler lock; queries read the
+    published view without it, so a slow install cannot stall them.
+    """
+    await rig.daemon.start()
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    real_apply = rig.backend.apply
+
+    async def slow_apply(plan: object) -> None:
+        entered.set()
+        await release.wait()
+        await real_apply(plan)  # type: ignore[arg-type]
+
+    rig.backend.apply = slow_apply  # type: ignore[method-assign]
+    before = rig.daemon.status()
+    reload_task = asyncio.create_task(rig.daemon.reload())
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # The install is in flight; a query in the same event loop still returns,
+    # and it reports the committed config, not a half-staged one.
+    status = await asyncio.wait_for(rig.daemon.handle("status", {}, ROOT), timeout=1.0)
+    assert status["policies"] == [asdict(p) for p in before.policies]
+    apps = await asyncio.wait_for(rig.daemon.handle("apps", {}, ROOT), timeout=1.0)
+    assert [entry["policy"] for entry in apps] == [p.name for p in before.policies]
+
+    release.set()
+    await reload_task
     await rig.daemon.stop()
 
 
