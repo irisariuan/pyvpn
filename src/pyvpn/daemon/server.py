@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import grp
 import json
 import logging
 import os
@@ -20,6 +21,27 @@ from typing import Any
 from pyvpn.daemon.api import MAX_LINE, METHODS, Error, ErrorCode, Response
 
 log = logging.getLogger(__name__)
+
+SOCKET_GROUP = "pyvpn"
+"""Unix group that may talk to the daemon (``pyvpn install`` creates it, 2c)."""
+SOCKET_MODE = 0o660
+"""Socket mode once the group exists: the daemon's uid and ``pyvpn`` only."""
+SOCKET_DIR_MODE = 0o750
+"""Directory mode for the socket's parent: no traversal for other users."""
+FALLBACK_SOCKET_MODE = 0o666
+"""Mode when the ``pyvpn`` group is absent, so a manual run still works.
+
+World-writable is the historical behaviour; it is kept only for a foreground
+run on a host that never ran ``pyvpn install``. The daemon logs a warning.
+"""
+
+
+def socket_group_id(group: str = SOCKET_GROUP) -> int | None:
+    """The gid of ``group``, or None when it does not exist."""
+    try:
+        return grp.getgrnam(group).gr_gid
+    except KeyError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -90,21 +112,62 @@ def acquire_instance_lock(path: Path) -> int:
 
 
 class ApiServer:
-    def __init__(self, path: str | os.PathLike[str], handler: Handler, mode: int = 0o666) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        handler: Handler,
+        mode: int | None = None,
+        *,
+        group: str = SOCKET_GROUP,
+    ) -> None:
         self.path = Path(path)
         self._handler = handler
+        # ``mode`` is explicit in tests; production derives it from the group.
         self._mode = mode
+        self._group = group
+        self._gid: int | None = None
+        self._created_dir = False
         self._server: asyncio.Server | None = None
         self._inode: int | None = None
         self._clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
         self._closing = False
         self.drain_timeout = 5.0
-        # The socket is world-accessible: bound what one local user can hold.
+        # The socket is reachable by the ``pyvpn`` group: bound what one member
+        # can hold.
         self.max_clients = 64
         self.idle_timeout = 30.0  # seconds a connection may wait between requests
 
+    @property
+    def mode(self) -> int:
+        """The socket mode this server will use (resolved on first ``start``)."""
+        if self._mode is not None:
+            return self._mode
+        return SOCKET_MODE if self._gid is not None else FALLBACK_SOCKET_MODE
+
+    def _resolve_access(self) -> None:
+        """Pick the socket's group and mode before the server binds it."""
+        if self._mode is not None:  # tests pin both
+            return
+        self._gid = socket_group_id(self._group)
+        if self._gid is None:
+            log.warning(
+                "%s group not found: the daemon socket is world-writable until "
+                "`pyvpn install` creates it (systemd) or you create it by hand",
+                self._group,
+            )
+
     async def start(self, *, start_serving: bool = True) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._resolve_access()
+        # Only a directory the daemon creates is the daemon's to narrow to
+        # 0750. A caller that already made the socket's parent (a test tmpdir,
+        # a custom --socket path) keeps whatever mode it chose, so an
+        # unprivileged client can still reach the socket.
+        try:
+            self.path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=False)
+        except FileExistsError:
+            pass
+        else:
+            self._created_dir = True
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISSOCK(self.path.lstat().st_mode):
                 raise RuntimeError(f"API socket path is occupied: {self.path}")
@@ -112,11 +175,28 @@ class ApiServer:
                 raise RuntimeError(f"another pyvpn daemon is serving {self.path}")
             self.path.unlink(missing_ok=True)  # stale socket from a previous run
         self._closing = False
-        self._server = await asyncio.start_unix_server(
-            self._accept, path=str(self.path), limit=MAX_LINE, start_serving=start_serving
-        )
+        # Bind under a restrictive umask: the socket exists with a mode from
+        # the moment it is created, so there is no window where a wider mode or
+        # the process umask applies before the chmod below.
+        previous_umask = os.umask(0o077)
+        try:
+            self._server = await asyncio.start_unix_server(
+                self._accept, path=str(self.path), limit=MAX_LINE, start_serving=start_serving
+            )
+        finally:
+            os.umask(previous_umask)
         self._inode = self.path.stat().st_ino
-        os.chmod(self.path, self._mode)
+        self._apply_access()
+
+    def _apply_access(self) -> None:
+        """Set the socket's mode and group; narrow the parent only if we made it."""
+        if self._created_dir:
+            with contextlib.suppress(OSError):
+                os.chmod(self.path.parent, SOCKET_DIR_MODE)
+        if self._gid is not None:
+            with contextlib.suppress(OSError):
+                os.chown(self.path, -1, self._gid)
+        os.chmod(self.path, self.mode)
 
     async def serve(self) -> None:
         assert self._server is not None
