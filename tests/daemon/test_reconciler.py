@@ -363,6 +363,43 @@ async def test_additive_domain_edit_keeps_learned_dests(config: Config) -> None:
     await r.close()
 
 
+async def test_a_drop_prefix_moves_learned_addresses_to_the_drop_set(config: Config) -> None:
+    r, backend, _ = make()
+    await r.set_config(config)
+    await r.update_targets({"office": up("office", "wlan1")})
+    await r.add_dests(DestSet(3, frozenset({NET_A})))
+    office = config.policies[2]
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cidr:10.20.0.0/16")})
+    await r.commit_config(
+        config.model_copy(update={"policies": (*config.policies[:2], dropped)}),
+        (DestSet(3, frozenset({NET_A}), drop=True),),
+        {},
+    )
+    assert r.dynamic_dests == {}
+    assert r.dynamic_drops == {3: DestSet(3, frozenset({NET_A}), drop=True)}
+    assert backend.last.policies[2].drops == DestSet(3, frozenset({NET_A}), drop=True)
+    await r.close()
+
+
+async def test_a_drop_prefix_leaves_uncovered_learned_addresses_routed(config: Config) -> None:
+    r, _, _ = make()
+    await r.set_config(config)
+    await r.update_targets({"office": up("office", "wlan1")})
+    await r.add_dests(DestSet(3, frozenset({NET_A, NET_B})))
+    office = config.policies[2]
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cidr:10.20.0.0/16")})
+    await r.commit_config(
+        config.model_copy(update={"policies": (*config.policies[:2], dropped)}),
+        (DestSet(3, frozenset({NET_A}), drop=True),),
+        {},
+    )
+    assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_B}))}
+    assert r.dynamic_drops == {3: DestSet(3, frozenset({NET_A}), drop=True)}
+    await r.close()
+
+
 class StuckStopDns(FakeDnsService):
     def __init__(self) -> None:
         super().__init__()

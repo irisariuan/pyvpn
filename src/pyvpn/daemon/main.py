@@ -47,7 +47,7 @@ from pyvpn.daemon.server import ApiError
 from pyvpn.dns.service import PolicyDnsService
 from pyvpn.dns.upstream import BoundUpstream
 from pyvpn.match.asn import REFRESH_HINT, AsnCache
-from pyvpn.match.policy import PolicyMatcher, matcher_factory
+from pyvpn.match.policy import PolicyMatcher, RuleConfigError, matcher_factory
 from pyvpn.platform.base import Backend
 from pyvpn.platform.linux.dns import bound_dns_socket
 from pyvpn.platform.linux.netlink import NetlinkEventSource, NetlinkTargetWatcher
@@ -447,7 +447,9 @@ async def serve(assembly: Assembly) -> int:
     try:
         try:
             await daemon.start()
-        except (ConfigError, ApiError, StateError, OSError) as exc:
+        except (ConfigError, RuleConfigError, ApiError, StateError, OSError) as exc:
+            # A refused rule set or ASN cache is a configuration error, not a
+            # crash: report it and exit 1 so the unit's restart policy decides.
             log.error("cannot start: %s", exc)
             return 1
         # Only now: a reload must not run concurrently with startup's install.

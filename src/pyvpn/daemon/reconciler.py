@@ -93,6 +93,45 @@ def _carry_restored(
     return out
 
 
+def _reclassify_learned(
+    static: Iterable[DestSet], dests: dict[int, DestSet], drops: dict[int, DestSet]
+) -> None:
+    """Move learned addresses a new static drop prefix now covers into the drop set.
+
+    ``_carry_learned_dests`` keeps a policy's learned addresses when the new
+    rules only add to the old ones, and a ``drop:`` addition counts as
+    additive. That would leave an address the policy already learned in its
+    routed set, so a cached answer would keep reaching the target after the
+    config said to drop it. Moving the covered addresses keeps the two sets
+    disjoint. A ``drop:`` hostname cannot be tied to an address without the
+    DNS answer that named it, so those keep routing until the next lookup
+    publishes them as dropped. Removing a ``drop:`` rule is not additive, so
+    the carry already forgets the whole set and no move is needed.
+    """
+    covered: dict[int, DestSet] = {}
+    for dest in static:
+        if not dest.drop:
+            continue
+        previous = covered.get(dest.policy_id)
+        covered[dest.policy_id] = dest if previous is None else previous | dest
+    for policy_id, prefixes in covered.items():
+        held = dests.get(policy_id)
+        if held is None:
+            continue
+        inside4 = frozenset(n for n in held.v4 if any(n.subnet_of(p) for p in prefixes.v4))
+        inside6 = frozenset(n for n in held.v6 if any(n.subnet_of(p) for p in prefixes.v6))
+        if not inside4 and not inside6:
+            continue
+        moved = DestSet(policy_id, inside4, inside6, drop=True)
+        previous = drops.get(policy_id)
+        drops[policy_id] = moved if previous is None else previous | moved
+        rest = DestSet(policy_id, held.v4 - inside4, held.v6 - inside6)
+        if rest:
+            dests[policy_id] = rest
+        else:
+            dests.pop(policy_id)
+
+
 def _only_adds_rules(old: tuple[str, ...], new: tuple[str, ...]) -> bool:
     """Whether ``new`` keeps every rule of ``old`` and adds only plain rules."""
     kept = set(new)
@@ -302,17 +341,19 @@ class Reconciler:
         static_sets: Iterable[DestSet],
         bindings: Mapping[int, AppBinding],
     ) -> None:
+        static_dests, static_drops = _split(static_sets)
         if self.config is None and (self._restored or self._restored_drops):
             self.dynamic_dests = _carry_restored(self._restored, config)
             self.dynamic_drops = _carry_restored(self._restored_drops, config)
         else:
             self.dynamic_dests = _carry_learned_dests(self.config, config, self.dynamic_dests)
             self.dynamic_drops = _carry_learned_dests(self.config, config, self.dynamic_drops)
+        _reclassify_learned(static_drops.values(), self.dynamic_dests, self.dynamic_drops)
         self._restored = {}
         self._restored_drops = {}
         self.config = config
         self.bindings = dict(bindings)
-        self.static_dests, self.static_drops = _split(static_sets)
+        self.static_dests, self.static_drops = static_dests, static_drops
         self._generation = next(self._generations)
 
     def _snapshot(self) -> tuple[object, ...]:
