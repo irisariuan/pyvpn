@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import pwd
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -101,29 +101,27 @@ class SelectorMatcher:
 
     @staticmethod
     def matches(selector: AppSelector, process: ProcessInfo) -> bool:
-        field: str
-        expected: object
+        # One hook per selector kind, so a new field cannot be silently
+        # compared against the wrong attribute: ``ProcessInfo`` may hold
+        # ``None`` for anything the reader could not determine.
         field, expected = next(iter(selector.model_dump(exclude_none=True).items()))
-        if field == "exe":
-            return process.exe == expected
-        if field == "name":
-            return process.name == expected
-        if field == "uid":
-            return process.uid == expected
-        if field == "user":
-            return process.user == expected
-        if field == "flatpak":
-            return process.flatpak == expected or (
-                process.flatpak is not None and process.flatpak.startswith(f"{expected}-")
-            )
-        if field == "snap":
-            return process.snap == expected
-        if field == "unit":
-            unit = str(expected)
-            return any(
-                part == unit or part.endswith("/" + unit) for part in process.cgroup.splitlines()
-            )
-        return False
+        checks: dict[str, Callable[[object], bool]] = {
+            "exe": lambda _: process.exe == expected,
+            "name": lambda _: process.name == expected,
+            "unit": lambda _: any(
+                part == str(expected) or part.endswith("/" + str(expected))
+                for part in process.cgroup.splitlines()
+            ),
+            "uid": lambda _: process.uid == expected,
+            "user": lambda _: process.user == expected,
+            "flatpak": lambda _: (
+                process.flatpak == expected
+                or (process.flatpak is not None and process.flatpak.startswith(f"{expected}-"))
+            ),
+            "snap": lambda _: process.snap == expected,
+        }
+        check = checks.get(field)
+        return check(expected) if check is not None else False
 
     def matches_policy(self, policy: Policy, process: ProcessInfo) -> bool:
         excluded = self.expand(policy.exclude_apps)
