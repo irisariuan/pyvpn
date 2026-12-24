@@ -27,7 +27,7 @@ dev = [
     # The type checker is part of the build: pin it so a release cannot break
     # CI on unchanged code (mypy 2.5 added errors to code mypy 2.4 accepted).
     "mypy==2.5.0",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "google-re2>=1.1",
 ]
 
