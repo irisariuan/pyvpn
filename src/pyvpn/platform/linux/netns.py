@@ -109,6 +109,12 @@ class NetnsSystem(Protocol):
     def links(self) -> set[str]:
         """Interface names in the daemon's network namespace."""
 
+    def stat(self, path: Path) -> tuple[int, int] | None:
+        """``(st_dev, st_ino)`` of a namespace handle, or None when it is gone."""
+
+    def ifindex(self, name: str) -> int | None:
+        """The index of an interface, or None when it does not exist."""
+
     def read_sysctl(self, key: str) -> str | None:
         """A ``/proc/sys`` value (``net/ipv4/...``), or None when it does not exist."""
 
@@ -156,6 +162,19 @@ class HostSystem:
 
     def links(self) -> set[str]:
         return {name for _, name in socket.if_nameindex()}
+
+    def stat(self, path: Path) -> tuple[int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def ifindex(self, name: str) -> int | None:
+        try:
+            return socket.if_nametoindex(name)
+        except OSError:
+            return None
 
     def read_sysctl(self, key: str) -> str | None:
         try:
@@ -250,10 +269,12 @@ class DnsRelay:
         upstream: tuple[str, int],
         *,
         timeout: float = 5.0,
+        netns_inode: tuple[int, int] | None = None,
     ) -> None:
         self._udp_sock = udp
         self._tcp_sock = tcp
         self.upstream = upstream
+        self.netns_inode = netns_inode
         self._timeout = timeout
         self._udp: asyncio.DatagramTransport | None = None
         self._server: asyncio.Server | None = None
@@ -372,6 +393,20 @@ class _IifRule:
     table: int
 
 
+@dataclass(frozen=True)
+class _Namespace:
+    """What pyvpn recorded when it created a namespace (ownership marker).
+
+    ``inode`` identifies the namespace handle; a re-created namespace has a
+    different inode, so the marker also tells a surviving pair that its
+    namespace is gone. ``ifindex`` identifies the host end of the veth.
+    """
+
+    inode: tuple[int, int]
+    veth: str
+    ifindex: int
+
+
 def veth_policy_id(name: str) -> int | None:
     """The policy id of a host-side veth name (``pyvpn-h<id>``), else None."""
     m = _VETH.fullmatch(name)
@@ -391,6 +426,7 @@ class NetnsManager:
         self._sys: NetnsSystem = system or HostSystem(proc_sys=proc_sys, netns_dir=netns_dir)
         self._netns_dir = netns_dir
         self._record = run_dir / "forwarding.json"
+        self._markers_path = run_dir / "netns.json"
         self._prefix = prefix
         self._ns_name = re.compile(re.escape(prefix) + r"([1-9][0-9]?)")
         self._configured: set[int] = set()
@@ -429,6 +465,89 @@ class NetnsManager:
         tmp.write_text(json.dumps(sorted(names)) + "\n")
         os.replace(tmp, self._record)
 
+    def _markers(self) -> dict[int, _Namespace]:
+        """The ownership markers written when pyvpn created a namespace."""
+        try:
+            doc = json.loads(self._markers_path.read_text())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            log.warning("ignoring unreadable %s: %s", self._markers_path, exc)
+            return {}
+        entries = doc.get("namespaces") if isinstance(doc, dict) else None
+        if not isinstance(entries, dict):
+            return {}
+        out: dict[int, _Namespace] = {}
+        for key, value in entries.items():
+            try:
+                pid = int(key)
+                inode = (int(value["inode"][0]), int(value["inode"][1]))
+                veth = str(value["veth"])
+                ifindex = int(value["ifindex"])
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            out[pid] = _Namespace(inode, veth, ifindex)
+        return out
+
+    def _save_markers(self, markers: dict[int, _Namespace]) -> None:
+        self._markers_path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {
+            "version": 1,
+            "namespaces": {
+                str(pid): {"inode": list(m.inode), "veth": m.veth, "ifindex": m.ifindex}
+                for pid, m in sorted(markers.items())
+            },
+        }
+        tmp = self._markers_path.with_name(self._markers_path.name + ".tmp")
+        tmp.write_text(json.dumps(doc, sort_keys=True) + "\n")
+        os.replace(tmp, self._markers_path)
+
+    def _mark(self, pid: int) -> None:
+        """Record that the namespace and veth for ``pid`` are pyvpn's."""
+        inode = self._sys.stat(self.path(pid))
+        ifindex = self._sys.ifindex(netns_host_veth(pid))
+        if inode is None or ifindex is None:
+            raise NetnsError(f"cannot record ownership of {self.path(pid)}")
+        markers = self._markers()
+        markers[pid] = _Namespace(inode, netns_host_veth(pid), ifindex)
+        self._save_markers(markers)
+
+    def _unmark(self, pid: int) -> None:
+        markers = self._markers()
+        if markers.pop(pid, None) is not None:
+            self._save_markers(markers)
+
+    async def _peer_inside(self, ns: str, peer: str) -> bool:
+        """Whether the veth peer link is actually in the namespace ``ns``."""
+        try:
+            await self._sys.run(["ip", "-n", ns, "link", "show", peer])
+        except NetnsError:
+            return False
+        return True
+
+    async def _owned(self, pid: int, ns: str, marker: _Namespace | None) -> bool:
+        """Whether an existing namespace/veth is pyvpn's, not a foreign one.
+
+        The namespace inode can only answer for the namespace. Decide the host
+        link separately with ``_owns_host_link``: the caller may cut that link
+        off or delete it, and a replacement carrying the same name has its own
+        interface index. Without a marker (an upgrade from a version that did
+        not write one, or a crash between create and mark) the strict signature
+        is the veth peer sitting inside the namespace named ``pyvpn-p<id>``.
+        """
+        inode = self._sys.stat(self.path(pid))
+        if marker is not None and inode is not None and marker.inode == inode:
+            return True
+        if marker is not None and self._veth_matches(marker):
+            # The pair is still ours but the namespace was re-created under
+            # it (``ip netns delete`` leaves the veth on the host). Rebuild
+            # the pair rather than wedging every later apply.
+            return True
+        return await self._peer_inside(ns, netns_peer_veth(pid))
+
+    def _veth_matches(self, marker: _Namespace) -> bool:
+        return marker.veth in self._sys.links() and self._sys.ifindex(marker.veth) == marker.ifindex
+
     async def _targets(self, wanted: dict[int, PolicyPlan]) -> set[str]:
         """Interfaces replies to the namespaces arrive on (forwarding must be on).
 
@@ -459,7 +578,11 @@ class NetnsManager:
         links = self._sys.links()
         for name in sorted(links):
             pid = veth_policy_id(name)
-            if pid is not None and pid not in wanted:
+            if pid is None or pid in wanted:
+                continue
+            # Cutting off is destructive too: the link must be provably ours,
+            # not just sit beside a namespace that is.
+            if await self._owns_policy(pid) and self._owns_host_link(pid):
                 await self._cut_off(name)
                 self._ready.pop(pid, None)
                 self._configured.discard(pid)
@@ -481,12 +604,50 @@ class NetnsManager:
     async def _ensure(self, pid: int, names: set[str], links: set[str]) -> None:
         ns = policy_netns(pid, self._prefix)
         host, peer = netns_host_veth(pid), netns_peer_veth(pid)
+        marker = self._markers().get(pid)
+        have_host = host in links
+        recreated = False
+        if pid in self._configured and ns in names and have_host:
+            # Configured by this daemon: nothing to verify, no subprocesses.
+            inode = self._sys.stat(self.path(pid))
+            if inode is not None and marker is not None and marker.inode == inode:
+                return
         if ns not in names:
-            self._configured.discard(pid)
+            if have_host:
+                # The pair is back in the host namespace: a leftover whose
+                # namespace is gone. Rebuild it rather than wedging the apply,
+                # but only when the host link is provably the one pyvpn made.
+                if not self._owns_host_link(pid):
+                    raise NetnsError(
+                        f"{host} exists but {ns} does not and the link is not marked as "
+                        "pyvpn's; refusing to delete it"
+                    )
+                log.warning("deleting leftover %s: its namespace %s is gone", host, ns)
+                await self._delete_pair(host)
+                have_host = False
             await self._sys.run(["ip", "netns", "add", ns])
-        if host not in links:
+            recreated = True
+        elif have_host and not await self._peer_inside(ns, peer):
+            # The namespace and the host pair disagree. Both halves must be
+            # provably ours before the host link is deleted: the namespace by
+            # its marker (or the peer signature), the link by its ifindex.
+            if not await self._owned(pid, ns, marker) or not self._owns_host_link(pid):
+                raise NetnsError(
+                    f"{ns} exists but its veth pair is not inside it; refusing to touch it"
+                )
+            await self._delete_pair(host)
+            have_host = False
+            recreated = True
+        if recreated:
             self._configured.discard(pid)
             self._ready.pop(pid, None)
+        elif not have_host and not await self._owned(pid, ns, marker):
+            # A namespace without its veth: adopt it only when it is pyvpn's.
+            raise NetnsError(
+                f"{ns} exists without a pyvpn veth and is not marked as pyvpn's; "
+                "refusing to adopt it"
+            )
+        if not have_host:
             await self._sys.run(
                 ["ip", "link", "add", host, "type", "veth", "peer", "name", peer, "netns", ns]
             )
@@ -530,6 +691,36 @@ class NetnsManager:
             )
         await run([*enter, "nft", "-f", "-"], input=render(build_netns_ruleset()))
         self._configured.add(pid)
+        self._mark(pid)
+
+    async def _delete_pair(self, host: str) -> None:
+        """Delete a veth pair by its host end (the peer goes with it)."""
+        await self._sys.run(["ip", "link", "del", "dev", host])
+
+    def _owns_host_link(self, pid: int) -> bool:
+        """Whether the host end ``pyvpn-h<id>`` is the link pyvpn created.
+
+        The marker records the ifindex of that link; a foreign interface that
+        merely reuses the name has a different one, and a replaced link too.
+        Without a marker there is no proof, so the link is never touched.
+        """
+        marker = self._markers().get(pid)
+        if marker is None or marker.veth != netns_host_veth(pid):
+            return False
+        return self._sys.ifindex(marker.veth) == marker.ifindex
+
+    async def _owns_policy(self, pid: int) -> bool:
+        """Whether the namespace/veth for ``pid`` may be deleted as pyvpn's.
+
+        With the namespace present, a matching marker or a peer inside it is
+        proof. With the namespace gone, the host link must still match the
+        marker's ifindex: a leftover of ours qualifies, a foreign interface
+        that happens to be called ``pyvpn-h<id>`` does not.
+        """
+        ns = policy_netns(pid, self._prefix)
+        if ns not in self._sys.netns_names():
+            return self._owns_host_link(pid)
+        return await self._owned(pid, ns, self._markers().get(pid))
 
     async def activate(self, plan: RoutingPlan) -> None:
         """After the nft commit: let each namespace out through its rules."""
@@ -584,10 +775,15 @@ class NetnsManager:
 
         for name in sorted(links):
             vid = veth_policy_id(name)
-            if vid is not None and vid not in wanted:
+            if vid is not None and vid not in wanted and await self._owns_policy(vid):
                 await run(["ip", "link", "del", "dev", name])
         for name in stale_ns:
-            await run(["ip", "netns", "delete", name])
+            pid = int(self._ns_name.fullmatch(name).group(1))  # type: ignore[union-attr]
+            if await self._owns_policy(pid):
+                await run(["ip", "netns", "delete", name])
+                self._unmark(pid)
+            else:
+                log.warning("leaving %s: it is not marked as pyvpn's", name)
         await self._close_relays(set(wanted))
         for pid in sorted(set(self._ready) - set(wanted)):
             del self._ready[pid]
@@ -595,7 +791,11 @@ class NetnsManager:
     async def teardown(self) -> None:
         """Delete every pyvpn veth (namespaces stay, cut off), rules and relays."""
         self._ready.clear()
-        veths = sorted(n for n in self._sys.links() if veth_policy_id(n) is not None)
+        veths = []
+        for name in sorted(self._sys.links()):
+            pid = veth_policy_id(name)
+            if pid is not None and await self._owns_policy(pid):
+                veths.append(name)
         for name in veths:
             with contextlib.suppress(OSError):
                 self._sys.write_sysctl(f"net/ipv4/conf/{name}/forwarding", "0")
@@ -680,7 +880,13 @@ class NetnsManager:
 
     async def _sync_relay(self, pid: int, stub_port: int | None) -> None:
         relay = self._relays.get(pid)
-        if relay is not None and stub_port is not None and relay.upstream[1] == stub_port:
+        inode = self._sys.stat(self.path(pid))
+        if (
+            relay is not None
+            and stub_port is not None
+            and relay.upstream[1] == stub_port
+            and relay.netns_inode == inode
+        ):
             return
         if relay is not None:
             await self._relays.pop(pid).close()
@@ -692,6 +898,6 @@ class NetnsManager:
             if exc.errno == errno.EADDRINUSE:
                 raise NetnsError(f"port 53 is already in use inside {self.path(pid)}") from exc
             raise
-        relay = DnsRelay(udp, tcp, ("127.0.0.1", stub_port))
+        relay = DnsRelay(udp, tcp, ("127.0.0.1", stub_port), netns_inode=inode)
         await relay.start()
         self._relays[pid] = relay

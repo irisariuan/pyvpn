@@ -29,7 +29,7 @@ from pyvpn.netfilter.render import render
 from pyvpn.netfilter.ruleset import build_netns_ruleset
 from pyvpn.platform.base import IsolatedCommand
 from pyvpn.platform.linux.isolated import client_fd, spawn_isolated, supplementary_groups
-from pyvpn.platform.linux.netns import DnsRelay, NetnsManager, veth_policy_id
+from pyvpn.platform.linux.netns import DnsRelay, NetnsError, NetnsManager, veth_policy_id
 from pyvpn.state import AppBinding, PolicyPlan, RoutingPlan
 
 NETNS_DIR = Path("/run/netns")
@@ -60,6 +60,9 @@ class FakeSystem:
     def __init__(self) -> None:
         self.log: list[str] = []
         self.namespaces: set[str] = set()
+        self.peers: dict[str, set[str]] = {}  # namespace -> peer links inside it
+        self.host_peer: dict[str, tuple[str, str]] = {}  # host link -> (namespace, peer)
+        self.inodes: dict[str, tuple[int, int]] = {}
         self.link_set: set[str] = {"lo", "eth0", "tun0"}
         self.sysctl: dict[str, str] = {
             "net/ipv6/conf/all/disable_ipv6": "0",
@@ -72,24 +75,54 @@ class FakeSystem:
         self.fail: str | None = None
 
     async def run(self, argv: Sequence[str], *, input: str | None = None) -> str:
+        from pyvpn.platform.linux.netns import NetnsError
+
         line = " ".join(argv)
         if self.fail is not None and line.startswith(self.fail):
-            from pyvpn.platform.linux.netns import NetnsError
-
             raise NetnsError(f"{line}: simulated failure")
         if argv[:4] == ["ip", "-j", "-4", "rule"]:
             return json.dumps(self.rules)
         if argv[:4] == ["ip", "-j", "-4", "route"]:
             return json.dumps(self.default_routes)
+        if (
+            len(argv) > 5
+            and argv[0] == "ip"
+            and argv[1] == "-n"
+            and argv[3] == "link"
+            and argv[4] == "show"
+        ):
+            # "ip -n NS link show PEER": a read-only probe, not a change.
+            if argv[5] not in self.peers.get(argv[2], set()):
+                raise NetnsError(f"Device {argv[5]} does not exist in {argv[2]}")
+            return ""
+        # "ip -n NS addr|route ... dev PEER" fails when the peer is not there.
+        dev = argv[7] if len(argv) > 7 and argv[3] == "addr" else None
+        dev = argv[9] if len(argv) > 9 and argv[3] == "route" else dev
+        in_netns = argv[0] == "ip" and argv[1] == "-n"
+        if dev is not None and in_netns and dev not in self.peers.get(argv[2], set()):
+            raise NetnsError(f"Cannot find device {dev}")
+        if argv[:2] == ["ip", "addr"] and argv[5] not in self.link_set:
+            raise NetnsError(f"Cannot find device {argv[5]}")
         self.log.append(line + (" <<nft" if input is not None else ""))
         if argv[:3] == ["ip", "netns", "add"]:
             self.namespaces.add(argv[3])
+            self.inodes[argv[3]] = (1, len(self.inodes) + 1)
         elif argv[:3] == ["ip", "netns", "delete"]:
             self.namespaces.discard(argv[3])
+            self.peers.pop(argv[3], None)
+            self.inodes.pop(argv[3], None)
         elif argv[:3] == ["ip", "link", "add"]:
             self.link_set.add(argv[3])
+            if "netns" in argv:
+                ns = argv[argv.index("netns") + 1]
+                peer = argv[argv.index("peer") + 2]  # "peer name <peer>"
+                self.peers.setdefault(ns, set()).add(peer)
+                self.host_peer[argv[3]] = (ns, peer)
         elif argv[:4] == ["ip", "link", "del", "dev"]:
             self.link_set.discard(argv[4])
+            if argv[4] in self.host_peer:
+                ns, peer = self.host_peer.pop(argv[4])
+                self.peers.get(ns, set()).discard(peer)
         elif argv[:4] == ["ip", "-4", "rule", "add"]:
             self.rules.append({"priority": int(argv[5]), "iif": argv[7], "table": argv[9]})
         elif argv[:4] == ["ip", "-4", "rule", "del"]:
@@ -101,6 +134,12 @@ class FakeSystem:
 
     def links(self) -> set[str]:
         return set(self.link_set)
+
+    def stat(self, path: Path) -> tuple[int, int] | None:
+        return self.inodes.get(path.name)
+
+    def ifindex(self, name: str) -> int | None:
+        return sorted(self.link_set).index(name) + 1 if name in self.link_set else None
 
     def read_sysctl(self, key: str) -> str | None:
         return self.sysctl.get(key)
@@ -303,14 +342,186 @@ async def test_a_fresh_manager_recovers_after_a_daemon_restart(tmp_path: Path) -
 
 async def test_stale_veth_from_a_crash_is_cut_off_at_startup(tmp_path: Path) -> None:
     sys_ = FakeSystem()
+    sys_.namespaces.add("pyvpn-p9")
+    sys_.inodes["pyvpn-p9"] = (1, 9)
     sys_.link_set.add("pyvpn-h9")
+    sys_.peers["pyvpn-p9"] = {"pyvpn-n9"}
+    sys_.host_peer["pyvpn-h9"] = ("pyvpn-p9", "pyvpn-n9")
     sys_.sysctl["net/ipv4/conf/pyvpn-h9/forwarding"] = "1"
+    # A crash between create and mark leaves no marker. Cutting the stale link
+    # off still needs proof that it is ours: the peer inside the namespace is
+    # that signature, so record it the way a first run would.
+    manager(tmp_path, sys_)._mark(9)  # _mark is synchronous
     netns = manager(tmp_path, sys_)
     await netns.prepare(RoutingPlan())
     assert sys_.sysctl["net/ipv4/conf/pyvpn-h9/forwarding"] == "0"
     assert sys_.log[-1] == "ip link set dev pyvpn-h9 down"
     await netns.activate(RoutingPlan())
     assert "pyvpn-h9" not in sys_.link_set
+
+
+async def test_a_foreign_namespace_is_not_adopted(tmp_path: Path) -> None:
+    sys_ = FakeSystem()
+    # Someone else's namespace happens to use our name; no pyvpn veth inside.
+    sys_.namespaces.add("pyvpn-p1")
+    sys_.inodes["pyvpn-p1"] = (1, 1)
+    netns = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match="refusing to adopt"):
+        await netns.prepare(RoutingPlan((plan(1),)))
+    assert "pyvpn-p1" in sys_.namespaces
+    assert "pyvpn-h1" not in sys_.link_set
+
+
+async def test_a_foreign_namespace_is_not_deleted(tmp_path: Path) -> None:
+    sys_ = FakeSystem()
+    sys_.namespaces.add("pyvpn-p7")
+    sys_.inodes["pyvpn-p7"] = (1, 7)
+    netns = manager(tmp_path, sys_)
+    await netns.prepare(RoutingPlan())
+    await netns.activate(RoutingPlan())
+    assert "pyvpn-p7" in sys_.namespaces
+
+
+async def test_a_foreign_host_link_is_never_deleted(tmp_path: Path) -> None:
+    """A link that merely uses our name, with no namespace and no marker.
+
+    The namespace for policy 3 is gone but someone else's interface is called
+    ``pyvpn-h3``. There is no ownership proof, so prepare must refuse rather
+    than delete it.
+    """
+    sys_ = FakeSystem()
+    sys_.link_set.add("pyvpn-h3")
+    netns = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match="refusing to delete it"):
+        await netns.prepare(RoutingPlan((plan(3),)))
+    assert "pyvpn-h3" in sys_.link_set
+    assert "ip link del dev pyvpn-h3" not in sys_.log
+
+
+async def test_a_replaced_host_link_is_never_deleted(tmp_path: Path) -> None:
+    """The marker proves the namespace, but the host link was replaced.
+
+    ``marker.ifindex`` no longer matches the live ``pyvpn-h4``, so the link is
+    foreign even though the namespace inode is still ours.
+    """
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(4),))
+    await first.prepare(p)
+    await first.activate(p)
+    marker = json.loads((tmp_path / "run" / "netns.json").read_text())["namespaces"]["4"]
+    # A different interface takes the old index, and pyvpn-h4 is re-created
+    # under the same name with a new one.
+    sys_.link_set.discard("pyvpn-h4")
+    sys_.host_peer.pop("pyvpn-h4", None)
+    sys_.link_set.add("aaa-first")  # sorts before pyvpn-h4: its index shifts
+    sys_.link_set.add("pyvpn-h4")
+    sys_.namespaces.discard("pyvpn-p4")
+    sys_.peers.pop("pyvpn-p4", None)
+    sys_.inodes["pyvpn-p4"] = (1, 404)  # the namespace was re-created too
+    sys_.namespaces.add("pyvpn-p4")
+    sys_.log.clear()
+    assert sys_.ifindex("pyvpn-h4") != marker["ifindex"]
+    second = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match=r"refusing to (touch|delete) it"):
+        await second.prepare(p)
+    assert "ip link del dev pyvpn-h4" not in sys_.log
+    assert "pyvpn-h4" in sys_.link_set
+
+
+async def test_a_replaced_link_is_not_cut_off_either(tmp_path: Path) -> None:
+    """The inode alone must not authorise cutting a foreign link off.
+
+    Our namespace survives, its peer is gone from inside it, and the host link
+    that now carries the name is a replacement. Deleting it is refused, but
+    taking it *down* has to be refused too: the first branch of ``_owned``
+    used to return True on the inode match alone.
+    """
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(8),))
+    await first.prepare(p)
+    await first.activate(p)
+    marker = json.loads((tmp_path / "run" / "netns.json").read_text())["namespaces"]["8"]
+    # Our namespace stays; its peer disappears; a replacement link appears
+    # under the same name with a different index.
+    sys_.peers.pop("pyvpn-p8", None)
+    sys_.host_peer.pop("pyvpn-h8", None)
+    sys_.link_set.discard("pyvpn-h8")
+    sys_.link_set.add("aaa-shift")  # moves pyvpn-h8's index
+    sys_.link_set.add("pyvpn-h8")
+    sys_.log.clear()
+    assert sys_.ifindex("pyvpn-h8") != marker["ifindex"]
+    second = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match=r"refusing to (touch|delete) it"):
+        await second.prepare(p)
+    assert "ip link set dev pyvpn-h8 down" not in sys_.log
+    assert sys_.sysctl.get("net/ipv4/conf/pyvpn-h8/forwarding") != "0"
+
+
+async def test_a_leftover_pair_with_a_matching_marker_is_deleted(tmp_path: Path) -> None:
+    """The legitimate case: our own pair, namespace gone, marker intact."""
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(5),))
+    await first.prepare(p)
+    await first.activate(p)
+    sys_.namespaces.discard("pyvpn-p5")  # the namespace vanished, pair survived
+    sys_.peers.pop("pyvpn-p5", None)
+    sys_.log.clear()
+    second = manager(tmp_path, sys_)
+    await second.prepare(p)
+    assert "ip link del dev pyvpn-h5" in sys_.log
+
+
+async def test_a_stale_pair_without_a_marker_is_left_alone(tmp_path: Path) -> None:
+    """An upgrade from a version that wrote no marker: no proof, no deletion."""
+    sys_ = FakeSystem()
+    sys_.link_set.add("pyvpn-h6")
+    netns = manager(tmp_path, sys_)
+    with pytest.raises(NetnsError, match="refusing to delete it"):
+        await netns.prepare(RoutingPlan((plan(6),)))
+    assert "ip link del dev pyvpn-h6" not in sys_.log
+
+
+async def test_a_recreated_namespace_rebuilds_the_pair(tmp_path: Path) -> None:
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(2),))
+    await first.prepare(p)
+    await first.activate(p)
+    # The namespace is deleted and re-created while the host end survives.
+    sys_.namespaces.discard("pyvpn-p2")
+    sys_.peers.pop("pyvpn-p2", None)
+    sys_.inodes["pyvpn-p2"] = (1, 42)
+    sys_.namespaces.add("pyvpn-p2")
+    sys_.log.clear()
+    second = manager(tmp_path, sys_)
+    await second.prepare(p)
+    assert "ip link del dev pyvpn-h2" in sys_.log
+    assert "ip link add pyvpn-h2 type veth peer name pyvpn-n2 netns pyvpn-p2" in sys_.log
+    assert "pyvpn-n2" in sys_.peers["pyvpn-p2"]
+    await second.activate(p)
+    assert second.ready(2) is not None
+
+
+async def test_a_recreated_namespace_reopens_the_relay(tmp_path: Path) -> None:
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(2, dns_stub_port=dns_stub_port(2)),))
+    await first.prepare(p)
+    await first.activate(p)
+    assert len(sys_.listeners) == 1
+    # Re-create the namespace; the relay must be reopened against the new one.
+    sys_.namespaces.discard("pyvpn-p2")
+    sys_.peers.pop("pyvpn-p2", None)
+    sys_.inodes["pyvpn-p2"] = (1, 43)
+    sys_.namespaces.add("pyvpn-p2")
+    second = manager(tmp_path, sys_)
+    await second.prepare(p)
+    await second.activate(p)
+    assert len(sys_.listeners) == 2
+    await second.close()
 
 
 async def test_unrelated_namespaces_are_never_deleted(tmp_path: Path) -> None:
