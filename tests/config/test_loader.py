@@ -82,6 +82,9 @@ def test_load_config_refuses_writable_file_when_root(
     path.write_text(VALID_CONFIG, encoding="utf-8")
     path.chmod(mode)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    # The file must be root-owned for the mode check to be reached at all; the
+    # test file is not root's when the suite runs unprivileged (CI is root).
+    monkeypatch.setattr(os, "fstat", lambda fd: _stat_with_uid(fd, 0))
     with pytest.raises(ConfigFileError, match="must not be group- or world-writable"):
         load_config(path)
 
