@@ -152,26 +152,32 @@ class PolicyDnsService:
         prefixes = inherited or {(): float("inf")}
         owners: dict[IPv4Network | IPv6Network, Owner] = {}
         # The daemon needs the name each address came from, so publication
-        # stays per name chain: an address is published once per owner, under
-        # the first chain that carried it.
+        # stays per name chain. The *effective* chain is published, prefix
+        # included: a standalone lookup of an alias reached from a selected
+        # name must carry the name that selected it, or a later reload cannot
+        # re-decide the address from the match that put it there.
         chains: dict[IPv4Network | IPv6Network, DomainChain] = {}
         for path, addresses in paths.addresses.items():
-            winners = {decide_chain(matcher, prefix + path) for prefix in prefixes}
+            chain_path: DomainChain = path
+            decisions: dict[Owner, DomainChain] = {}
+            for prefix in prefixes:
+                effective = prefix + path
+                owner = decide_chain(matcher, effective)
+                if owner is not None:
+                    decisions.setdefault(owner, effective)
             # The same question might be a direct lookup. A cached exclusion
             # must never remove a policy that protects the endpoint on its own.
             if inherited and (direct := decide_chain(matcher, path)) is not None:
-                winners.add(direct)
-            winners.discard(None)
-            if len(winners) > 1:
+                decisions.setdefault(direct, chain_path)
+            if len(decisions) > 1:
                 raise RuntimeError("shared DNS alias has conflicting routing policies")
-            if not winners:
+            if not decisions:
                 continue
-            winner = winners.pop()
-            assert winner is not None
+            ((winner, published_chain),) = decisions.items()
             for address in addresses:
                 if owners.setdefault(address, winner) != winner:
                     raise RuntimeError("shared DNS address has conflicting routing policies")
-                chains.setdefault(address, path)
+                chains.setdefault(address, published_chain)
         groups: dict[tuple[Owner, DomainChain], list[IPv4Network | IPv6Network]] = defaultdict(list)
         for address, owner in owners.items():
             groups[owner, chains[address]].append(address)

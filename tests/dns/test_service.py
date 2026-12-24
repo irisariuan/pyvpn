@@ -368,6 +368,49 @@ def test_address_followup_uses_cname_origin_until_expiry(
     asyncio.run(run())
 
 
+def test_a_later_lookup_of_an_inherited_alias_publishes_the_full_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An alias reached from a selected name keeps that name when re-looked up.
+
+    ``selected.example`` answers ``edge.example``; a separate lookup of
+    ``edge.example`` is then matched through the stored origin. The daemon must
+    be told ``("selected.example", "edge.example")``, not just the alias, or a
+    reload cannot see that the selected name is what put the address there.
+    """
+    monkeypatch.setattr(dns_service, "time", Mock(monotonic=lambda: 100.0))
+
+    async def upstream(_: PolicyPlan, query: dns.message.Message) -> dns.message.Message:
+        owner = query.question[0].name
+        reply = dns.message.make_response(query)
+        if owner == dns.name.from_text("selected.example."):
+            reply.answer.append(dns.rrset.from_text(owner, 4, "IN", "CNAME", "edge.example."))
+        reply.answer.append(dns.rrset.from_text("edge.example.", 300, "IN", "A", "192.0.2.10"))
+        return dns.message.from_wire(reply.to_wire())
+
+    async def run() -> None:
+        matcher = FakeRuleMatcher({"selected.example": 1})
+        service = PolicyDnsService(upstream, matcher_factory=lambda: matcher)
+        backend = FakeBackend()
+        service.on_answer(backend.add_to_set)
+        stub = _Stub(service, replace(_plan(), dests=DestSet(1)))
+
+        async def lookup(name: str) -> None:
+            query = dns.message.make_query(name, "A")
+            await stub.answer(query.to_wire(), tcp=False)
+
+        await lookup("selected.example.")
+        assert backend.names == [("selected.example", "edge.example")]
+
+        # A separate lookup of the alias alone: matched through the origin.
+        backend.sets.clear()
+        backend.names.clear()
+        await lookup("edge.example.")
+        assert backend.names == [("selected.example", "edge.example")]
+
+    asyncio.run(run())
+
+
 def test_upgrade_preserves_legacy_alias_ttl(tmp_path: Path) -> None:
     path = tmp_path / "aliases.db"
     old_time = 1_700_000_000
