@@ -33,7 +33,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_network
 from pyvpn.config.models import Config
 from pyvpn.daemon.planner import build_plan
 from pyvpn.platform.base import Backend
-from pyvpn.services import DnsService, RuleMatcher
+from pyvpn.services import DnsService, RuleMatcher, decide_chain
 from pyvpn.state import AppBinding, DestSet, PolicyPlan, RoutingPlan, TargetStatus
 
 log = logging.getLogger(__name__)
@@ -66,6 +66,20 @@ def _carry_learned_dests(
         if dests:
             out[new_id] = replace(dests, policy_id=new_id)
     return out
+
+
+def _without(dests: DestSet, address: IPv4Network | IPv6Network) -> DestSet:
+    """``dests`` with one address removed."""
+    if isinstance(address, IPv4Network):
+        return replace(dests, v4=dests.v4 - {address})
+    return replace(dests, v6=dests.v6 - {address})
+
+
+def _has_drop_rules(config: Config, pid: int) -> bool:
+    """Whether a policy has a ``drop:`` rule, so a drop set can be installed."""
+    if not 1 <= pid <= len(config.policies):
+        return False
+    return any(rule.lstrip().startswith("drop:") for rule in config.policies[pid - 1].domains)
 
 
 def _split(sets: Iterable[DestSet]) -> tuple[dict[int, DestSet], dict[int, DestSet]]:
@@ -153,6 +167,11 @@ class Reconciler:
         # The same for ``drop:`` rules (``DestSet.drop``).
         self.static_drops: dict[int, DestSet] = {}
         self.dynamic_drops: dict[int, DestSet] = {}
+        # The DNS name chain each learned address came from, so a reload can
+        # re-decide the name against the new rules. ``DestSet`` keeps only
+        # addresses, and a newly added ``drop:`` rule for a hostname cannot be
+        # applied to an address without knowing the name that produced it.
+        self.learned_names: dict[tuple[int, IPv4Network | IPv6Network], tuple[str, ...]] = {}
 
         self.enabled = True
         self.applied: RoutingPlan | None = None
@@ -208,7 +227,7 @@ class Reconciler:
         inside ``batch()`` to avoid an unbound window, or use
         ``commit_config`` to apply config and bindings in one step."""
         async with self._lock:
-            self._swap_config(config, static_sets, {})
+            self._swap_config(config, static_sets, {}, matcher)
             self.matcher = matcher
             self._committed = self._generation
             with contextlib.suppress(Exception):  # retried on the next DNS answer
@@ -236,7 +255,7 @@ class Reconciler:
             try:
                 if self.enabled:
                     await self._quiesce_dns_locked()
-                self._swap_config(config, static_sets, bindings)
+                self._swap_config(config, static_sets, bindings, matcher)
                 if self.enabled:
                     plan = self.plan()
                     assert plan is not None
@@ -301,6 +320,7 @@ class Reconciler:
         config: Config,
         static_sets: Iterable[DestSet],
         bindings: Mapping[int, AppBinding],
+        matcher: RuleMatcher | None = None,
     ) -> None:
         if self.config is None and (self._restored or self._restored_drops):
             self.dynamic_dests = _carry_restored(self._restored, config)
@@ -308,12 +328,76 @@ class Reconciler:
         else:
             self.dynamic_dests = _carry_learned_dests(self.config, config, self.dynamic_dests)
             self.dynamic_drops = _carry_learned_dests(self.config, config, self.dynamic_drops)
+        self._reclassify_learned(config, matcher if matcher is not None else self.matcher)
         self._restored = {}
         self._restored_drops = {}
         self.config = config
         self.bindings = dict(bindings)
         self.static_dests, self.static_drops = _split(static_sets)
         self._generation = next(self._generations)
+
+    def _reclassify_learned(self, config: Config, matcher: RuleMatcher | None) -> None:
+        """Move learned addresses whose name the new rules decide differently.
+
+        ``_carry_learned_dests`` keeps a set when the new ``domains`` only add
+        rules, so an address learned before a reload survives it. A *hostname*
+        ``drop:`` rule added by that reload cannot be applied to an address
+        without the name that produced it, which is why ``learned_names`` is
+        kept: each address is re-decided here by its chain against the new
+        matcher and moved between the route and drop sets, or dropped entirely
+        when no policy claims its name any more (fail closed: the address falls
+        back to the default route instead of staying routed by a stale answer).
+        """
+        if matcher is None:
+            return
+        for name, learned in (("route", self.dynamic_dests), ("drop", self.dynamic_drops)):
+            for pid, dests in list(learned.items()):
+                addresses: tuple[IPv4Network | IPv6Network, ...] = (*dests.v4, *dests.v6)
+                for address in addresses:
+                    chain = self.learned_names.get((pid, address))
+                    if chain is None:
+                        # Learned before names were kept: nothing to re-decide.
+                        continue
+                    moved = self._redecide(
+                        pid, address, chain, matcher, config, is_drop=name == "drop"
+                    )
+                    if moved:
+                        learned[pid] = _without(dests, address)
+                        if not learned[pid]:
+                            del learned[pid]
+
+    def _redecide(
+        self,
+        pid: int,
+        address: IPv4Network | IPv6Network,
+        chain: tuple[str, ...],
+        matcher: RuleMatcher,
+        config: Config,
+        *,
+        is_drop: bool,
+    ) -> bool:
+        """Re-place ``address`` under its chain; True when it left its set."""
+        owner = decide_chain(matcher, chain)
+        if owner is None:
+            self.learned_names.pop((pid, address), None)
+            return True
+        owner_pid, drop = owner
+        if owner_pid == pid and drop == is_drop:
+            return False  # same policy, same side: leave it alone
+        self.learned_names.pop((pid, address), None)
+        if drop and not _has_drop_rules(config, owner_pid):
+            # A policy with no drop: rules would have no set to fail closed
+            # into, so the address is dropped rather than left routed.
+            log.warning("dropping learned %s: policy %d has no drop rules", address, owner_pid)
+            return True
+        target = self.dynamic_drops if drop else self.dynamic_dests
+        moved = target.get(owner_pid) or DestSet(owner_pid, drop=drop)
+        if isinstance(address, IPv4Network):
+            target[owner_pid] = replace(moved, v4=moved.v4 | {address})
+        else:
+            target[owner_pid] = replace(moved, v6=moved.v6 | {address})
+        self.learned_names[(owner_pid, address)] = chain
+        return True
 
     def _snapshot(self) -> tuple[object, ...]:
         return (
@@ -327,15 +411,15 @@ class Reconciler:
         )
 
     def _restore(self, saved: tuple[object, ...]) -> None:
-        (
-            self.config,
-            self.bindings,
-            self.static_dests,
-            self.dynamic_dests,
-            self.static_drops,
-            self.dynamic_drops,
-            self._generation,
-        ) = saved  # type: ignore[assignment]
+        config, bindings, static, dynamic, static_drop, dynamic_drop, generation = saved
+        # The snapshot is built by ``_snapshot`` from these same fields.
+        self.config = config  # type: ignore[assignment]
+        self.bindings = bindings  # type: ignore[assignment]
+        self.static_dests = static  # type: ignore[assignment]
+        self.dynamic_dests = dynamic  # type: ignore[assignment]
+        self.static_drops = static_drop  # type: ignore[assignment]
+        self.dynamic_drops = dynamic_drop  # type: ignore[assignment]
+        self._generation = generation  # type: ignore[assignment]
 
     async def update_targets(self, statuses: Mapping[str, TargetStatus]) -> None:
         self.statuses = dict(statuses)
@@ -366,9 +450,10 @@ class Reconciler:
     async def add_dests(self, dests: DestSet, names: tuple[str, ...] = ()) -> None:
         """DNS callback: return only once ``dests`` is governed by installed rules.
 
-        ``names`` is the DNS chain the addresses came from. A reload needs it to
-        re-decide a name against the new rules; the reclassification that uses
-        it lands in a follow-up, so it is accepted and ignored for now.
+        ``names`` is the DNS chain the addresses came from. It is kept with the
+        learned addresses so a later reload can re-decide that name against the
+        new rules: an address whose name a new ``drop:`` rule claims has to move
+        from the route set to the drop set, which the addresses alone cannot say.
         """
         generation = self._committed
         async with self._lock:
@@ -392,6 +477,16 @@ class Reconciler:
                 await self._backend.add_to_set(dests)
                 prev = learned.get(dests.policy_id)
                 learned[dests.policy_id] = dests if prev is None else prev | dests
+                if names:
+                    # An address reached through two chains keeps the first:
+                    # both are protected by this policy, and the later lookup
+                    # replaces the entry anyway.
+                    learned_addresses: tuple[IPv4Network | IPv6Network, ...] = (
+                        *dests.v4,
+                        *dests.v6,
+                    )
+                    for address in learned_addresses:
+                        self.learned_names.setdefault((dests.policy_id, address), names)
                 self.applied = RoutingPlan(tuple(plans))
                 if learned[dests.policy_id] != prev or self._learned_unsaved:
                     # Only acknowledge the answer once a successor daemon will

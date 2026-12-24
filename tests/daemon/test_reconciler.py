@@ -8,6 +8,7 @@ import pytest
 
 from pyvpn.config.models import Config
 from pyvpn.daemon.reconciler import DnsNotGoverned, Reconciler
+from pyvpn.match.policy import PolicyMatcher
 from pyvpn.state import AppBinding, DestSet, PolicyPlan, RoutingPlan
 from tests.fakes import FakeBackend, FakeDnsService
 from tests.fakes.targets import down, up
@@ -368,6 +369,57 @@ async def test_additive_domain_edit_keeps_learned_dests(config: Config) -> None:
         config.model_copy(update={"policies": (*config.policies[:2], excluded)}), (), {}
     )
     assert r.dynamic_dests == {}  # an exclusion may un-match learned addresses
+    await r.close()
+
+
+async def test_a_new_hostname_drop_rule_moves_a_cached_address(config: Config) -> None:
+    """A cached address follows a ``drop:`` rule added by a reload.
+
+    The app learned ``cache.example`` -> NET_A. Reloading with
+    ``drop:cache.example`` must move NET_A into the drop set without waiting
+    for another DNS answer, which only works because the address kept the name
+    it came from.
+    """
+    r, _, _ = make()
+    await r.set_config(config, matcher=PolicyMatcher.from_config(config))
+    office = config.policies[2]
+    await r.add_dests(DestSet(3, frozenset({NET_A})), ("cache.example",))
+    assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_A}))}
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cache.example")})
+    after = config.model_copy(update={"policies": (*config.policies[:2], dropped)})
+    await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
+
+    assert 3 not in r.dynamic_dests
+    assert r.dynamic_drops == {3: DestSet(3, frozenset({NET_A}), drop=True)}
+    await r.close()
+
+
+async def test_a_cached_address_whose_name_stops_matching_is_dropped(config: Config) -> None:
+    """Fail closed: an address no policy claims any more leaves the route set."""
+    r, _, _ = make()
+    await r.set_config(config, matcher=PolicyMatcher.from_config(config))
+    await r.add_dests(DestSet(3, frozenset({NET_A})), ("cache.example",))
+
+    office = config.policies[2]
+    narrowed = office.model_copy(update={"domains": ("still.corp.example",)})
+    after = config.model_copy(update={"policies": (*config.policies[:2], narrowed)})
+    await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
+
+    assert r.dynamic_dests == {}
+    await r.close()
+
+
+async def test_a_learned_address_without_a_name_is_left_alone(config: Config) -> None:
+    """Addresses learned before names were kept survive an additive reload."""
+    r, _, _ = make()
+    await r.set_config(config, matcher=PolicyMatcher.from_config(config))
+    await r.add_dests(DestSet(3, frozenset({NET_A})))  # no names
+    office = config.policies[2]
+    added = office.model_copy(update={"domains": (*office.domains, "more.example")})
+    after = config.model_copy(update={"policies": (*config.policies[:2], added)})
+    await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
+    assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_A}))}
     await r.close()
 
 
