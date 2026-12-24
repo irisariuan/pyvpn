@@ -18,6 +18,7 @@ from pyvpn.cli.install import (
     InstallError,
     InstallFile,
     desktop_file_path,
+    ensure_socket_group,
     render_desktop_file,
     render_systemd_unit,
     systemd_unit_path,
@@ -319,13 +320,20 @@ def _default_daemon_executable() -> str:
 def _run_install(args: argparse.Namespace, as_json: bool) -> int:
     unit = render_systemd_unit(args.exec_start or _default_daemon_executable())
     path = _redirect_path(systemd_unit_path(args.scope), args.root)
+    created = False
     if args.write:
+        # The unit's SupplementaryGroups needs the group to exist, and the
+        # socket is only protected once it does. A redirected --root is a test
+        # install: no host group is touched.
+        if args.root is None:
+            created = ensure_socket_group()
         write_install_file(InstallFile(path, unit))
 
     result = {
         "written": bool(args.write),
         "path": str(path),
         "content": unit,
+        "group_created": created,
     }
     if as_json:
         print_json(result)
