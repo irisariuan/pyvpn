@@ -379,11 +379,13 @@ class Daemon:
 
     async def handle(self, method: str, params: dict[str, Any], peer: PeerCred | None) -> Any:
         if method == "status":
-            async with self._config_lock:  # never show a staged, uncommitted config
-                return dataclasses.asdict(self.status())
+            # A reload installs rules while holding the reconciler lock, which
+            # publishes new routing atomically. Reading the view without that
+            # lock therefore never shows a half-installed config, and a query
+            # arriving mid-reload is answered instead of waiting behind it.
+            return dataclasses.asdict(self.status())
         if method == "apps":
-            async with self._config_lock:
-                return [dataclasses.asdict(e) for e in self.apps()]
+            return [dataclasses.asdict(e) for e in self.apps()]
         if method == "place_pid":
             return await self._place_pid(params, peer)
         if method == "run_isolated":
