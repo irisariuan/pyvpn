@@ -459,6 +459,26 @@ async def test_a_replaced_link_is_not_cut_off_either(tmp_path: Path) -> None:
     assert sys_.sysctl.get("net/ipv4/conf/pyvpn-h8/forwarding") != "0"
 
 
+async def test_a_recreated_pair_is_marked_straight_away(tmp_path: Path) -> None:
+    """A rebuilt pair records its identity before anything else can crash."""
+    sys_ = FakeSystem()
+    first = manager(tmp_path, sys_)
+    p = RoutingPlan((plan(6, dns_stub_port=dns_stub_port(6)),))
+    await first.prepare(p)
+    await first.activate(p)
+    marker = json.loads((tmp_path / "run" / "netns.json").read_text())["namespaces"]["6"]
+    # The host veth alone disappears; the namespace stays ours.
+    sys_.host_peer.pop("pyvpn-h6", None)
+    sys_.link_set.discard("pyvpn-h6")
+    sys_.link_set.add("aaa-shift")  # the rebuilt link gets a different index
+    second = manager(tmp_path, sys_)
+    await second.prepare(p)
+    new = json.loads((tmp_path / "run" / "netns.json").read_text())["namespaces"]["6"]
+    assert new["inode"] == marker["inode"]
+    assert new["ifindex"] == sys_.ifindex("pyvpn-h6")
+    assert new["ifindex"] != marker["ifindex"]
+
+
 async def test_a_leftover_pair_with_a_matching_marker_is_deleted(tmp_path: Path) -> None:
     """The legitimate case: our own pair, namespace gone, marker intact."""
     sys_ = FakeSystem()

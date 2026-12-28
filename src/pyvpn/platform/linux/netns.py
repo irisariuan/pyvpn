@@ -654,7 +654,16 @@ class NetnsManager:
             # A new interface copies conf/default/forwarding; keep it off
             # until the forward rules for it are committed.
             self._sys.write_sysctl(f"net/ipv4/conf/{host}/forwarding", "0")
-        if pid in self._configured:
+            # Record the new pair immediately: a crash before ``_mark`` runs
+            # would leave a namespace and veth nobody could prove were ours, and
+            # every later attempt would refuse to adopt or remove them.
+            try:
+                self._mark(pid)
+            except NetnsError:
+                # Nothing to record (the pair is not visible yet). The peer
+                # signature still identifies it later.
+                log.debug("could not mark %s yet", host)
+        if pid in self._configured and not recreated:
             return
         run = self._sys.run
         if self._ipv6():
