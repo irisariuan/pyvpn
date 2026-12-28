@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pyvpn.constants import SOCKET_PATH
 from pyvpn.daemon.api import MAX_LINE, METHODS, Error, ErrorCode, Response
 
 log = logging.getLogger(__name__)
@@ -95,9 +96,23 @@ def peer_cred(sock: socket.socket | None) -> PeerCred | None:
     return PeerCred(pid, uid, gid, pidfd)
 
 
+def _owns_socket_dir(socket_path: Path) -> bool:
+    """Whether ``socket_path``'s parent is the daemon's own socket directory.
+
+    The daemon narrows and chowns its parent only when it is the documented
+    socket directory. A caller-supplied path (a test tmpdir, a custom
+    ``--socket``) keeps whatever mode it chose, so an unprivileged client can
+    still reach the socket.
+    """
+    return socket_path.parent == Path(SOCKET_PATH).parent
+
+
 def acquire_instance_lock(path: Path) -> int:
     """Lock the daemon instance until the caller closes the returned descriptor."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # This runs before ``ApiServer.start``, so it must not create the socket
+    # directory with a umask-derived mode: the server would then see an
+    # existing directory and skip setting the group permissions on it.
+    path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=True)
     lock_path = path.with_name(f"{path.name}.lock")
     # Keep this file in place so competing daemons always lock the same inode.
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -158,15 +173,17 @@ class ApiServer:
 
     async def start(self, *, start_serving: bool = True) -> None:
         self._resolve_access()
-        # Only a directory the daemon creates is the daemon's to narrow to
-        # 0750. A caller that already made the socket's parent (a test tmpdir,
-        # a custom --socket path) keeps whatever mode it chose, so an
-        # unprivileged client can still reach the socket.
+        # The daemon owns the documented socket directory, whether it creates
+        # it here or the instance lock created it a moment earlier. Any other
+        # parent (a test tmpdir, a custom --socket) keeps whatever mode its
+        # caller chose, so an unprivileged client can still reach the socket.
         try:
             self.path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=False)
         except FileExistsError:
             pass
         else:
+            self._created_dir = True
+        if _owns_socket_dir(self.path):
             self._created_dir = True
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISSOCK(self.path.lstat().st_mode):
@@ -189,13 +206,19 @@ class ApiServer:
         self._apply_access()
 
     def _apply_access(self) -> None:
-        """Set the socket's mode and group; narrow the parent only if we made it."""
+        """Set the socket's group and mode; the parent too when we created it."""
+        if self._created_dir and self._gid is not None:
+            # 0750 alone is not enough: members also need the directory to be
+            # theirs to traverse it.
+            with contextlib.suppress(OSError):
+                os.chown(self.path.parent, -1, self._gid)
         if self._created_dir:
             with contextlib.suppress(OSError):
                 os.chmod(self.path.parent, SOCKET_DIR_MODE)
         if self._gid is not None:
-            with contextlib.suppress(OSError):
-                os.chown(self.path, -1, self._gid)
+            # A failed chown must be reported: mode 0660 on the wrong group
+            # locks out every intended client, and suppressing it hid that.
+            os.chown(self.path, -1, self._gid)
         os.chmod(self.path, self.mode)
 
     async def serve(self) -> None:

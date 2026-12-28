@@ -4,9 +4,11 @@ import pytest
 
 from pyvpn.cli import main
 from pyvpn.cli.install import (
+    SOCKET_GROUP,
     InstallError,
     InstallFile,
     desktop_file_path,
+    ensure_socket_group,
     render_desktop_file,
     render_systemd_unit,
     systemd_unit_path,
@@ -160,3 +162,82 @@ def test_desktop_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     output = capsys.readouterr().out
     assert '"written": false' in output
     assert "pyvpn-Japan" not in output
+
+
+def test_the_unit_puts_the_daemon_in_the_socket_group() -> None:
+    """Without membership the daemon cannot chown its socket to the group."""
+    unit = render_systemd_unit("/usr/bin/pyvpn-daemon")
+    assert f"SupplementaryGroups={SOCKET_GROUP}" in unit
+    # In [Service], before ExecStart, so systemd applies it to the process.
+    service = unit.split("[Service]")[1].split("[Install]")[0]
+    assert f"SupplementaryGroups={SOCKET_GROUP}" in service
+
+
+def test_an_existing_group_is_not_recreated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("pyvpn.cli.install.grp.getgrnam", lambda name: object())
+    monkeypatch.setattr(
+        "pyvpn.cli.install.subprocess.run",
+        lambda argv, **_: pytest.fail("an existing group must not be created again"),
+    )
+    assert ensure_socket_group() is False
+
+
+def test_a_missing_group_is_created_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def missing(_: str) -> None:
+        raise KeyError(SOCKET_GROUP)
+
+    def record(argv: list[str], **_: object) -> None:
+        calls.append(argv)
+
+    monkeypatch.setattr("pyvpn.cli.install.grp.getgrnam", missing)
+    monkeypatch.setattr("pyvpn.cli.install.subprocess.run", record)
+    assert ensure_socket_group() is True
+    assert calls == [["groupadd", "--system", SOCKET_GROUP]]
+
+
+def test_a_group_that_cannot_be_created_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    def missing(_: str) -> None:
+        raise KeyError(SOCKET_GROUP)
+
+    def failing(argv: list[str], **_: object) -> None:
+        raise subprocess.CalledProcessError(1, argv, stderr="groupadd: group exists")
+
+    monkeypatch.setattr("pyvpn.cli.install.grp.getgrnam", missing)
+    monkeypatch.setattr("pyvpn.cli.install.subprocess.run", failing)
+    with pytest.raises(InstallError, match="cannot create the pyvpn group"):
+        ensure_socket_group()
+
+
+def test_install_write_leaves_the_host_group_alone_when_redirected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--root is a test install: it must not create a group on the host."""
+    monkeypatch.setattr(
+        "pyvpn.cli.ensure_socket_group",
+        lambda: pytest.fail("a redirected install must not touch host groups"),
+    )
+    assert main(["--json", "install", "--root", str(tmp_path), "--write"]) == 0
+    import json
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["written"] is True
+    assert result["group_created"] is False
+
+
+def test_install_write_reports_the_created_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def missing(_: str) -> None:
+        raise KeyError(SOCKET_GROUP)
+
+    monkeypatch.setattr("pyvpn.cli.install.grp.getgrnam", missing)
+    monkeypatch.setattr("pyvpn.cli.install.subprocess.run", lambda argv, **_: None)
+    monkeypatch.setattr("pyvpn.cli.write_install_file", lambda file: None)  # no root write
+    assert main(["--json", "install", "--write"]) == 0
+    import json
+
+    assert json.loads(capsys.readouterr().out)["group_created"] is True
