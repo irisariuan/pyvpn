@@ -1,3 +1,4 @@
+import contextlib
 import json
 import socket
 import threading
@@ -11,6 +12,7 @@ from pyvpn.daemon.client import (
     DaemonClient,
     DaemonProtocolError,
     DaemonRequestError,
+    DaemonTimeout,
     DaemonUnavailable,
 )
 
@@ -170,6 +172,65 @@ def test_place_pid_params(tmp_path: Path) -> None:
 def test_daemon_client_rejects_invalid_timeout(tmp_path: Path, timeout: float) -> None:
     with pytest.raises(ValueError, match="timeout"):
         DaemonClient(tmp_path / "daemon.sock", timeout=timeout)
+
+
+@pytest.mark.parametrize("slow_timeout", [0, -1, float("inf"), float("nan"), True])
+def test_daemon_client_rejects_invalid_slow_timeout(tmp_path: Path, slow_timeout: float) -> None:
+    with pytest.raises(ValueError, match="slow timeout"):
+        DaemonClient(tmp_path / "daemon.sock", slow_timeout=slow_timeout)
+
+
+def test_slow_timeout_cannot_be_shorter_than_the_timeout(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="must not be shorter"):
+        DaemonClient(tmp_path / "daemon.sock", timeout=5.0, slow_timeout=1.0)
+
+
+def serve_slowly(path: Path, response: bytes, delay: float) -> threading.Thread:
+    """Accept one connection, wait ``delay`` seconds, then answer."""
+    import time
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(1)
+
+    def serve() -> None:
+        conn, _ = server.accept()
+        with conn:
+            conn.makefile("rb").readline()
+            time.sleep(delay)
+            with contextlib.suppress(OSError):  # the client may have given up
+                conn.sendall(response)
+        server.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    return thread
+
+
+def test_a_slow_apply_is_not_reported_as_a_missing_daemon(tmp_path: Path) -> None:
+    path = tmp_path / "daemon.sock"
+    thread = serve_slowly(path, b'{"id":1,"ok":true,"result":{}}\n', 1.0)
+    # A reload waits on the backend, so it gets the slow budget and succeeds
+    # where a query budget would have given up.
+    assert DaemonClient(path, timeout=0.2, slow_timeout=5.0).reload() == {}
+    join(thread)
+
+
+def test_a_query_that_exceeds_its_budget_says_it_timed_out(tmp_path: Path) -> None:
+    path = tmp_path / "daemon.sock"
+    thread = serve_slowly(path, b'{"id":1,"ok":true,"result":{}}\n', 1.0)
+    with pytest.raises(DaemonTimeout, match="did not answer 'status' within"):
+        DaemonClient(path, timeout=0.2).status()
+    join(thread)
+
+
+def test_a_timeout_is_a_kind_of_unavailable(tmp_path: Path) -> None:
+    # Callers that only care "the daemon did not answer" keep working.
+    path = tmp_path / "daemon.sock"
+    thread = serve_slowly(path, b'{"id":1,"ok":true,"result":{}}\n', 1.0)
+    with pytest.raises(DaemonUnavailable):
+        DaemonClient(path, timeout=0.2).status()
+    join(thread)
 
 
 @pytest.mark.parametrize("pid", [0, -1, True])

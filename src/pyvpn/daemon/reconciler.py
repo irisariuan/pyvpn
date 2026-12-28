@@ -185,6 +185,8 @@ class Reconciler:
         self._generations = itertools.count(1)
         self._generation = 0
         self._committed = 0
+        # The config/bindings pair ``applied`` describes; see ``committed_view``.
+        self._committed_pair: tuple[Config, dict[int, AppBinding]] | None = None
 
     @property
     def last_error(self) -> str | None:
@@ -210,7 +212,7 @@ class Reconciler:
         async with self._lock:
             self._swap_config(config, static_sets, {})
             self.matcher = matcher
-            self._committed = self._generation
+            self._mark_committed()
             with contextlib.suppress(Exception):  # retried on the next DNS answer
                 self._notify_learned()
         await self.reconcile()
@@ -247,7 +249,7 @@ class Reconciler:
                     await self._sync_dns_locked(installed)
                 raise
             self.matcher = matcher
-            self._committed = self._generation
+            self._mark_committed()
             with contextlib.suppress(Exception):  # retried on the next DNS answer
                 self._notify_learned()
             if plan is not None:
@@ -314,6 +316,28 @@ class Reconciler:
         self.bindings = dict(bindings)
         self.static_dests, self.static_drops = _split(static_sets)
         self._generation = next(self._generations)
+
+    def committed_view(self) -> tuple[Config | None, dict[int, AppBinding]]:
+        """The config and bindings that the installed routing belongs to.
+
+        ``_swap_config`` assigns the new config and bindings *before*
+        ``_apply_locked`` installs the matching rules, so mid-reload the live
+        attributes describe a config whose routes are not installed yet. A
+        query that reads them together with ``applied`` would report one
+        half of a reload beside the other. ``_committed`` is the generation
+        ``applied`` belongs to; until it catches up with the staged generation
+        the installed rules still go with the previous pair.
+        """
+        committed = self._committed_pair
+        if committed is None or self._committed == self._generation:
+            return self.config, dict(self.bindings)
+        return committed
+
+    def _mark_committed(self) -> None:
+        """Record the config/bindings pair that ``applied`` now describes."""
+        self._committed = self._generation
+        if self.config is not None:
+            self._committed_pair = (self.config, dict(self.bindings))
 
     def _snapshot(self) -> tuple[object, ...]:
         return (

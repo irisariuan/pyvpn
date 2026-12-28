@@ -379,11 +379,13 @@ class Daemon:
 
     async def handle(self, method: str, params: dict[str, Any], peer: PeerCred | None) -> Any:
         if method == "status":
-            async with self._config_lock:  # never show a staged, uncommitted config
-                return dataclasses.asdict(self.status())
+            # A reload installs rules while holding the reconciler lock, which
+            # publishes new routing atomically. Reading the view without that
+            # lock therefore never shows a half-installed config, and a query
+            # arriving mid-reload is answered instead of waiting behind it.
+            return dataclasses.asdict(self.status())
         if method == "apps":
-            async with self._config_lock:
-                return [dataclasses.asdict(e) for e in self.apps()]
+            return [dataclasses.asdict(e) for e in self.apps()]
         if method == "place_pid":
             return await self._place_pid(params, peer)
         if method == "run_isolated":
@@ -422,9 +424,12 @@ class Daemon:
         policy reports ``not_installed`` rather than the route it would get.
         """
         r = self.reconciler
+        # Read the pair the installed rules belong to, so a query arriving
+        # mid-reload cannot report the staged config beside the previous routes.
+        config, _bindings = r.committed_view()
         applied = {p.policy_id: p for p in r.applied.policies} if r.applied else {}
         policies = []
-        for pid, pol in enumerate(self.config.policies, start=1):
+        for pid, pol in enumerate(config.policies if config else (), start=1):
             p = applied.get(pid)
             policies.append(
                 PolicyStatus(
@@ -445,8 +450,9 @@ class Daemon:
 
     def apps(self) -> list[AppsEntry]:
         out = []
-        for pid, pol in enumerate(self.config.policies, start=1):
-            b = self.reconciler.bindings.get(pid)
+        config, bindings = self.reconciler.committed_view()
+        for pid, pol in enumerate(config.policies if config else (), start=1):
+            b = bindings.get(pid)
             out.append(
                 AppsEntry(
                     policy_id=pid,
