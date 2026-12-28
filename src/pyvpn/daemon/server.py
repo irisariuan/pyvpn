@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pyvpn.constants import SOCKET_PATH
 from pyvpn.daemon.api import MAX_LINE, METHODS, Error, ErrorCode, Response
 
 log = logging.getLogger(__name__)
@@ -95,6 +96,17 @@ def peer_cred(sock: socket.socket | None) -> PeerCred | None:
     return PeerCred(pid, uid, gid, pidfd)
 
 
+def _owns_socket_dir(socket_path: Path) -> bool:
+    """Whether ``socket_path``'s parent is the daemon's own socket directory.
+
+    The daemon narrows and chowns its parent only when it is the documented
+    socket directory. A caller-supplied path (a test tmpdir, a custom
+    ``--socket``) keeps whatever mode it chose, so an unprivileged client can
+    still reach the socket.
+    """
+    return socket_path.parent == Path(SOCKET_PATH).parent
+
+
 def acquire_instance_lock(path: Path) -> int:
     """Lock the daemon instance until the caller closes the returned descriptor."""
     # This runs before ``ApiServer.start``, so it must not create the socket
@@ -161,15 +173,17 @@ class ApiServer:
 
     async def start(self, *, start_serving: bool = True) -> None:
         self._resolve_access()
-        # Only a directory the daemon creates is the daemon's to narrow to
-        # 0750. A caller that already made the socket's parent (a test tmpdir,
-        # a custom --socket path) keeps whatever mode it chose, so an
-        # unprivileged client can still reach the socket.
+        # The daemon owns the documented socket directory, whether it creates
+        # it here or the instance lock created it a moment earlier. Any other
+        # parent (a test tmpdir, a custom --socket) keeps whatever mode its
+        # caller chose, so an unprivileged client can still reach the socket.
         try:
             self.path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=False)
         except FileExistsError:
             pass
         else:
+            self._created_dir = True
+        if _owns_socket_dir(self.path):
             self._created_dir = True
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISSOCK(self.path.lstat().st_mode):

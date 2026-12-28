@@ -64,6 +64,43 @@ class Rig:
         return resp
 
 
+async def test_start_applies_the_socket_directory_permissions_under_a_strict_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real ``Daemon.start`` path must end with a restricted directory.
+
+    ``acquire_instance_lock`` creates the socket directory before the server
+    starts, so the server used to see an existing directory and skip both the
+    chmod and the chown. Under a restrictive umask that left the directory
+    without the group permissions the socket relies on.
+    """
+    import stat
+
+    from pyvpn.daemon import server as server_module
+    from pyvpn.daemon.server import SOCKET_DIR_MODE
+
+    monkeypatch.setattr(server_module, "socket_group_id", lambda group="pyvpn": os.getgid())
+    rig = Rig(tmp_path, make_config())
+    # The daemon-created directory is the documented one, so make this
+    # socket look like it lives there without touching /run.
+    run_dir = tmp_path / "run"
+    rig.daemon.server.path = run_dir / "pyvpn.sock"
+    rig.sock = rig.daemon.server.path
+    monkeypatch.setattr(server_module, "_owns_socket_dir", lambda path: True)
+
+    previous = os.umask(0o077)  # would create the directory 0700
+    try:
+        await rig.daemon.start()
+    finally:
+        os.umask(previous)
+    try:
+        assert stat.S_IMODE(run_dir.stat().st_mode) == SOCKET_DIR_MODE
+        assert run_dir.stat().st_gid == os.getgid()
+        assert stat.S_IMODE(rig.daemon.server.path.stat().st_mode) == 0o660
+    finally:
+        await rig.daemon.stop()
+
+
 @pytest.fixture
 def rig(tmp_path: Path, config: Config) -> Rig:
     return Rig(tmp_path, config)
