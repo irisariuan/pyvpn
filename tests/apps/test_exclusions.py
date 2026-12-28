@@ -190,3 +190,34 @@ def test_config_problems_expand_groups_and_skip_app_policies() -> None:
     )
     (problem,) = config_exclusion_problems(config)
     assert problem.startswith("policy 'corp': exclude_apps name: 'openvpn'")
+
+
+def test_an_unknown_user_in_apps_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``pyvpn test`` must reject it; the manager raises while binding otherwise."""
+    monkeypatch.setattr(
+        "pyvpn.apps.exclusions.pwd.getpwnam",
+        lambda name: (_ for _ in ()).throw(KeyError(name)),
+    )
+    policy = Policy(name="vpn", targets=("t",), apps=(AppSelector(user="nobody-here"),))
+    assert unsupported_exclusions(policy, ()) == [
+        "policy 'vpn': apps user: 'nobody-here' does not exist"
+    ]
+
+
+def test_a_known_user_in_apps_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    monkeypatch.setattr(
+        "pyvpn.apps.exclusions.pwd.getpwnam",
+        lambda name: types.SimpleNamespace(pw_uid=1000, pw_name=name),
+    )
+    policy = Policy(name="vpn", targets=("t",), apps=(AppSelector(user="alice"),))
+    assert unsupported_exclusions(policy, ()) == []
+
+
+async def test_an_unknown_user_fails_before_anything_is_bound(tmp_path: Path) -> None:
+    """The daemon refuses the config instead of starting and then raising."""
+    manager = AppManager(CgroupManager(tmp_path))
+    policy = Policy(name="vpn", targets=("t",), apps=(AppSelector(user="nobody-here"),))
+    with pytest.raises(ValueError, match="does not exist"):
+        await manager.bind(1, policy, ())

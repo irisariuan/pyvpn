@@ -47,20 +47,37 @@ def selector_field(selector: AppSelector) -> str:
     return next(iter(selector.model_dump(exclude_none=True)))
 
 
+def _user_exists(user: str) -> bool:
+    """Whether ``user`` resolves to an account on this host."""
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        return False
+    return True
+
+
 def unsupported_exclusions(policy: Policy, groups: Sequence[AppGroup]) -> list[str]:
-    """Why ``policy``'s ``exclude_apps`` cannot be enforced, or ``[]``."""
+    """Why ``policy`` cannot place or enforce its app selectors, or ``[]``.
+
+    Covers the *included* selectors as well as ``exclude_apps``: a ``user``
+    naming an account that does not exist cannot be resolved into a uid, and
+    the app manager raises for it while binding — after the daemon has started.
+    ``pyvpn test`` and the daemon's own config check both call this, so such a
+    config is refused before anything is installed or bound.
+    """
+    problems: list[str] = [
+        f"policy {policy.name!r}: apps user: {selector.user!r} does not exist"
+        for selector in expand(policy.apps, groups)
+        if selector.user is not None and not _user_exists(selector.user)
+    ]
     if not policy.exclude_apps:
-        return []
-    problems: list[str] = []
+        return problems
     for selector in expand(policy.exclude_apps, groups):
-        if selector.user is not None:
-            try:
-                pwd.getpwnam(selector.user)
-            except KeyError:
-                problems.append(
-                    f"policy {policy.name!r}: exclude_apps user: {selector.user!r} does not exist"
-                )
-                continue
+        if selector.user is not None and not _user_exists(selector.user):
+            problems.append(
+                f"policy {policy.name!r}: exclude_apps user: {selector.user!r} does not exist"
+            )
+            continue
         field = selector_field(selector)
         if field in ANY_PROCESS_FIELDS:
             continue
