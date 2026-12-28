@@ -97,7 +97,10 @@ def peer_cred(sock: socket.socket | None) -> PeerCred | None:
 
 def acquire_instance_lock(path: Path) -> int:
     """Lock the daemon instance until the caller closes the returned descriptor."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # This runs before ``ApiServer.start``, so it must not create the socket
+    # directory with a umask-derived mode: the server would then see an
+    # existing directory and skip setting the group permissions on it.
+    path.parent.mkdir(mode=SOCKET_DIR_MODE, parents=True, exist_ok=True)
     lock_path = path.with_name(f"{path.name}.lock")
     # Keep this file in place so competing daemons always lock the same inode.
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
