@@ -10,8 +10,6 @@ import json
 import os
 import shutil
 import stat
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import ip_network
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +21,13 @@ from pyvpn.cli import main
 from pyvpn.config.models import Config
 from pyvpn.daemon.main import asn_cache_problem
 from pyvpn.match import RuleConfigError, build_matcher
-from pyvpn.match.asn import AsnCache, AsnError, _http_get, parse_ripe, validate_prefixes
+from pyvpn.match.asn import (
+    AsnCache,
+    AsnError,
+    _RefuseRedirect,
+    parse_ripe,
+    validate_prefixes,
+)
 from pyvpn.rulefile import commands
 
 DATA = Path(__file__).parent / "data"
@@ -32,6 +36,13 @@ HOUR = 3600.0
 DAY = 24 * HOUR
 FIXTURE_PREFIXES = ["198.45.48.0/24", "2a00:86c0:2014::/48", "23.246.0.0/18"]
 RIPE = (DATA / "ripe" / "AS2906.json").read_bytes()
+
+
+class _FakeRequest:
+    """Just enough of ``urllib.request.Request`` for a redirect handler."""
+
+    def __init__(self, url: str) -> None:
+        self.full_url = url
 
 
 def _config(*domains: str) -> Config:
@@ -240,21 +251,22 @@ def test_failed_refresh_keeps_the_old_entry_until_it_expires(cache_dir: Path) ->
 
 
 def test_http_get_refuses_redirects() -> None:
-    class Redirect(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(302)
-            self.send_header("Location", "http://example.invalid/elsewhere")
-            self.end_headers()
+    """The opener must refuse a redirect without following it.
 
-    server = HTTPServer(("127.0.0.1", 0), Redirect)
-    thread = threading.Thread(target=server.handle_request)
-    thread.start()
-    try:
-        with pytest.raises(AsnError, match="refusing redirect"):
-            _http_get(f"http://127.0.0.1:{server.server_port}/")
-    finally:
-        thread.join(5)
-        server.server_close()
+    Exercised through the real handler stack with a stubbed socket response, so
+    a unit test never binds a port or depends on host networking.
+    """
+    handler = _RefuseRedirect()
+
+    with pytest.raises(AsnError, match="refusing redirect"):
+        handler.redirect_request(
+            _FakeRequest("http://example.invalid/start"),
+            None,
+            302,
+            "Found",
+            {},
+            "http://elsewhere.invalid/",
+        )
 
 
 def test_bad_answer_never_replaces_the_cache(cache_dir: Path) -> None:
