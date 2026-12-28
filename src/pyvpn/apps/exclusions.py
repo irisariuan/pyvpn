@@ -22,6 +22,7 @@ a config, and ``pyvpn test`` reports the same problems.
 
 from __future__ import annotations
 
+import pwd
 from collections.abc import Iterable, Sequence
 
 from pyvpn.config.models import AppGroup, AppRef, AppSelector, Config, Policy
@@ -46,14 +47,53 @@ def selector_field(selector: AppSelector) -> str:
     return next(iter(selector.model_dump(exclude_none=True)))
 
 
+def _user_exists(user: str) -> bool:
+    """Whether ``user`` resolves to an account on this host."""
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        return False
+    return True
+
+
 def unsupported_exclusions(policy: Policy, groups: Sequence[AppGroup]) -> list[str]:
-    """Why ``policy``'s ``exclude_apps`` cannot be enforced, or ``[]``."""
-    if policy.apps or not policy.exclude_apps:
-        return []
-    problems: list[str] = []
+    """Why ``policy`` cannot place or enforce its app selectors, or ``[]``.
+
+    Covers the *included* selectors as well as ``exclude_apps``: a ``user``
+    naming an account that does not exist cannot be resolved into a uid, and
+    the app manager raises for it while binding — after the daemon has started.
+    ``pyvpn test`` and the daemon's own config check both call this, so such a
+    config is refused before anything is installed or bound.
+    """
+    problems: list[str] = [
+        f"policy {policy.name!r}: apps user: {selector.user!r} does not exist"
+        for selector in expand(policy.apps, groups)
+        if selector.user is not None and not _user_exists(selector.user)
+    ]
+    if not policy.exclude_apps:
+        return problems
     for selector in expand(policy.exclude_apps, groups):
+        if selector.user is not None and not _user_exists(selector.user):
+            problems.append(
+                f"policy {policy.name!r}: exclude_apps user: {selector.user!r} does not exist"
+            )
+            continue
         field = selector_field(selector)
         if field in ANY_PROCESS_FIELDS:
+            continue
+        if policy.apps:
+            # A uid/user app selector is a raw nft skuid match. A name/exe/...
+            # exclusion cannot be subtracted from it, so refuse the combination.
+            app_selectors = expand(policy.apps, groups)
+            if not any(
+                selector_field(app_selector) in ANY_PROCESS_FIELDS for app_selector in app_selectors
+            ):
+                continue
+            value = getattr(selector, field)
+            problems.append(
+                f"policy {policy.name!r}: exclude_apps {field}: {value!r} cannot be "
+                "combined with a uid/user app selector; exclude it by uid or user"
+            )
             continue
         value = getattr(selector, field)
         problems.append(
@@ -80,5 +120,7 @@ def exclusion_warnings(config: Config) -> list[str]:
         "placed; an excluded program started from a process already in this policy "
         "stays routed by it"
         for policy in config.policies
-        if policy.apps and policy.exclude_apps
+        if policy.apps
+        and policy.exclude_apps
+        and not unsupported_exclusions(policy, config.app_groups)
     ]
