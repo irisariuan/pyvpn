@@ -413,15 +413,20 @@ async def test_a_query_is_answered_while_a_reload_holds_the_install(
 
     rig.backend.apply = slow_apply  # type: ignore[method-assign]
     before = rig.daemon.status()
+    # A genuinely different config: an identical reload cannot show whether a
+    # query sees the staged one, because both halves read the same.
+    staged = with_appended_app_policy(with_changed_target(rig.config))
+    rig.config = staged  # ``reload`` reads it through the loader
     reload_task = asyncio.create_task(rig.daemon.reload())
     await asyncio.wait_for(entered.wait(), timeout=2.0)
 
     # The install is in flight; a query in the same event loop still returns,
-    # and it reports the committed config, not a half-staged one.
+    # and it reports the config the *installed* routes belong to.
     status = await asyncio.wait_for(rig.daemon.handle("status", {}, ROOT), timeout=1.0)
     assert status["policies"] == [asdict(p) for p in before.policies]
     apps = await asyncio.wait_for(rig.daemon.handle("apps", {}, ROOT), timeout=1.0)
     assert [entry["policy"] for entry in apps] == [p.name for p in before.policies]
+    assert [entry["policy"] for entry in apps] != [p.name for p in staged.policies]
 
     release.set()
     await reload_task
