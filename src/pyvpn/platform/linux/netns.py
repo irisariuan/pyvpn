@@ -794,7 +794,11 @@ class NetnsManager:
         veths = []
         for name in sorted(self._sys.links()):
             pid = veth_policy_id(name)
-            if pid is not None and await self._owns_policy(pid):
+            if pid is None:
+                continue
+            # Deleting is destructive: the link itself must be provably ours,
+            # not merely sit beside a namespace that is.
+            if await self._owns_policy(pid) and self._owns_host_link(pid):
                 veths.append(name)
         for name in veths:
             with contextlib.suppress(OSError):
