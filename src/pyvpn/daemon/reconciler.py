@@ -33,7 +33,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_network
 from pyvpn.config.models import Config
 from pyvpn.daemon.planner import build_plan
 from pyvpn.platform.base import Backend
-from pyvpn.services import DnsService, RuleMatcher, decide_chain
+from pyvpn.services import DnsService, RuleMatcher, ScopedMatcher, decide_chain
 from pyvpn.state import AppBinding, DestSet, PolicyPlan, RoutingPlan, TargetStatus
 
 log = logging.getLogger(__name__)
@@ -394,7 +394,11 @@ class Reconciler:
         is_drop: bool,
     ) -> None:
         """Place ``address`` under what one of its chains decides now."""
-        owner = decide_chain(matcher, chain)
+        # Live DNS decisions are scoped to the answering policy's rules. The
+        # global matcher here could hand an address to a different policy that
+        # merely shares a domain, so keep the scope when one is available.
+        scoped = matcher.scoped(pid) if isinstance(matcher, ScopedMatcher) else matcher
+        owner = decide_chain(scoped, chain)
         if owner is None:
             # This name no longer matches anything. Other chains for the same
             # address may still place it, so nothing is decided here.

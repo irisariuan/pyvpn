@@ -459,6 +459,36 @@ async def test_a_second_chain_still_moves_the_address_on_a_drop_rule(config: Con
     await r.close()
 
 
+async def test_reclassification_consults_a_scoped_matcher(config: Config) -> None:
+    """A scoped matcher must be consulted per policy, as live DNS does."""
+    r, _, _ = make()
+    office = config.policies[2]
+    seen: list[int] = []
+
+    class Recording(BaseMatcher):
+        """Scoped to a policy id; only Office routes the learned name."""
+
+        def __init__(self, policy_id: int | None = None) -> None:
+            self.policy_id = policy_id
+
+        def match(self, domain: str) -> int | None:
+            return 3 if domain == "cache.example" else None
+
+        def scoped(self, policy_id: int) -> BaseMatcher:  # type: ignore[override]
+            seen.append(policy_id)
+            return Recording(policy_id)
+
+    await r.set_config(config, matcher=Recording())
+    await r.add_dests(DestSet(3, frozenset({NET_A})), ("cache.example",))
+    added = office.model_copy(update={"domains": (*office.domains, "more.example")})
+    after = config.model_copy(update={"policies": (*config.policies[:2], added)})
+    await r.commit_config(after, (), {}, matcher=Recording(after))
+    # The address is re-decided through the policy it was learned under.
+    assert 3 in seen
+    assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_A}))}
+    await r.close()
+
+
 class StuckStopDns(FakeDnsService):
     def __init__(self) -> None:
         super().__init__()
