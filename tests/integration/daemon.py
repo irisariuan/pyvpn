@@ -153,22 +153,6 @@ def _cgroups_below(path: Path) -> list[Path]:
     return sorted(groups, key=lambda group: len(group.parts), reverse=True)
 
 
-def _empty_cgroup(path: Path, *, timeout: float = 5.0) -> None:
-    """Kill the processes in one cgroup and wait for ``cgroup.procs`` to empty."""
-    with contextlib.suppress(OSError):
-        (path / "cgroup.kill").write_text("1", encoding="ascii")
-    deadline = time.monotonic() + timeout
-    procs = path / "cgroup.procs"
-    while time.monotonic() < deadline:
-        try:
-            if not procs.read_text(encoding="ascii").strip():
-                return
-        except FileNotFoundError:
-            return
-        time.sleep(0.02)
-    raise NetbedError(f"cgroup {path} still has processes; cannot remove it")
-
-
 def _remove_cgroups(path: Path) -> None:
     """Remove a cgroup tree deepest first.
 
@@ -185,12 +169,34 @@ def _remove_cgroups(path: Path) -> None:
             raise NetbedError(f"cannot remove cgroup {group}: {exc}") from exc
 
 
+def _attached_pids() -> set[int]:
+    """Processes currently in ``pyvpn.slice``, whoever put them there."""
+    procs = CGROUP_SLICE / "cgroup.procs"
+    try:
+        return {int(pid) for pid in procs.read_text(encoding="ascii").split() if pid}
+    except (FileNotFoundError, ValueError):
+        return set()
+
+
 def _clear_slice() -> None:
-    """Remove ``pyvpn.slice``; fail loudly if a process is still attached."""
+    """Remove ``pyvpn.slice`` without killing a live session.
+
+    ``cgroup.kill`` reaches every process in the slice, including ones this test
+    run did not create: a real ``pyvpn`` session on the machine shares the same
+    global slice, and network namespaces do not isolate the cgroup tree. So the
+    slice is only cleared when it is empty, and a run that would have to kill
+    something is refused instead — deleting a stranger's traffic routing is
+    worse than a skipped test.
+    """
     if not CGROUP_SLICE.exists():
         return
-    for group in _cgroups_below(CGROUP_SLICE):
-        _empty_cgroup(group)
+    attached = _attached_pids()
+    if attached:
+        raise NetbedError(
+            f"{CGROUP_SLICE} holds {len(attached)} process(es) this run did not create "
+            f"(pids {sorted(attached)[:5]}); refusing to kill them. Stop the running "
+            "pyvpn session, or run the integration tests on a dedicated host."
+        )
     _remove_cgroups(CGROUP_SLICE)
 
 
