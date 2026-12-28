@@ -52,13 +52,17 @@ from the streams that use it.
 Once the M0 scaffold exists (see PLAN.md §7):
 
 ```bash
-ruff check . && ruff format --check .
-mypy src
-pytest            # unit tests, no root
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+.venv/bin/mypy src
+.venv/bin/pytest            # unit tests, no root
 sudo .venv/bin/python -m pytest -m integration   # netns integration tests (Linux, root)
 ```
 
-Run lint, types and unit tests before committing.
+The integration suite needs `iproute2`, `nftables`, `iputils-ping`, `openssl`
+and `util-linux` (`unshare`), plus a writable cgroup v2 tree; run
+`python -m tests.ci.preflight` first to check the host. Run lint, types and
+unit tests before committing.
 
 ## Git and commits
 
