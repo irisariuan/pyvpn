@@ -93,20 +93,20 @@ def _carry_restored(
     return out
 
 
-def _reclassify_learned(
-    static: Iterable[DestSet], dests: dict[int, DestSet], drops: dict[int, DestSet]
-) -> None:
-    """Move learned addresses a new static drop prefix now covers into the drop set.
+def _derived_drops(static: Iterable[DestSet], dests: Mapping[int, DestSet]) -> dict[int, DestSet]:
+    """Learned addresses a static ``drop:`` prefix covers, per policy.
 
     ``_carry_learned_dests`` keeps a policy's learned addresses when the new
     rules only add to the old ones, and a ``drop:`` addition counts as
-    additive. That would leave an address the policy already learned in its
-    routed set, so a cached answer would keep reaching the target after the
-    config said to drop it. Moving the covered addresses keeps the two sets
-    disjoint. A ``drop:`` hostname cannot be tied to an address without the
-    DNS answer that named it, so those keep routing until the next lookup
-    publishes them as dropped. Removing a ``drop:`` rule is not additive, so
-    the carry already forgets the whole set and no move is needed.
+    additive, so an address the policy already learned would stay in its routed
+    set and a cached answer would keep reaching the target.
+
+    These addresses are *derived* from the config and the current ASN cache, so
+    they are recomputed on every apply and never persisted: promoting them into
+    the saved drop state would leave an address blocked forever once the ASN
+    prefix that caused it is removed. A ``drop:`` hostname cannot be tied to an
+    address without the DNS answer that named it, so those keep routing until
+    the next lookup publishes them as dropped (see #51).
     """
     covered: dict[int, DestSet] = {}
     for dest in static:
@@ -114,22 +114,16 @@ def _reclassify_learned(
             continue
         previous = covered.get(dest.policy_id)
         covered[dest.policy_id] = dest if previous is None else previous | dest
+    derived: dict[int, DestSet] = {}
     for policy_id, prefixes in covered.items():
         held = dests.get(policy_id)
         if held is None:
             continue
         inside4 = frozenset(n for n in held.v4 if any(n.subnet_of(p) for p in prefixes.v4))
         inside6 = frozenset(n for n in held.v6 if any(n.subnet_of(p) for p in prefixes.v6))
-        if not inside4 and not inside6:
-            continue
-        moved = DestSet(policy_id, inside4, inside6, drop=True)
-        previous = drops.get(policy_id)
-        drops[policy_id] = moved if previous is None else previous | moved
-        rest = DestSet(policy_id, held.v4 - inside4, held.v6 - inside6)
-        if rest:
-            dests[policy_id] = rest
-        else:
-            dests.pop(policy_id)
+        if inside4 or inside6:
+            derived[policy_id] = DestSet(policy_id, inside4, inside6, drop=True)
+    return derived
 
 
 def _only_adds_rules(old: tuple[str, ...], new: tuple[str, ...]) -> bool:
@@ -192,6 +186,9 @@ class Reconciler:
         # The same for ``drop:`` rules (``DestSet.drop``).
         self.static_drops: dict[int, DestSet] = {}
         self.dynamic_drops: dict[int, DestSet] = {}
+        # Drop addresses derived from static drop: prefixes, recomputed on
+        # every apply so a refreshed ASN cache can release them again.
+        self.derived_drops: dict[int, DestSet] = {}
 
         self.enabled = True
         self.applied: RoutingPlan | None = None
@@ -348,7 +345,8 @@ class Reconciler:
         else:
             self.dynamic_dests = _carry_learned_dests(self.config, config, self.dynamic_dests)
             self.dynamic_drops = _carry_learned_dests(self.config, config, self.dynamic_drops)
-        _reclassify_learned(static_drops.values(), self.dynamic_dests, self.dynamic_drops)
+        # Recomputed every apply from the config and the ASN cache; never saved.
+        self.derived_drops = _derived_drops(static_drops.values(), self.dynamic_dests)
         self._restored = {}
         self._restored_drops = {}
         self.config = config
@@ -461,7 +459,7 @@ class Reconciler:
             for pid, d in src.items():
                 dests[pid] = d if pid not in dests else dests[pid] | d
         drops: dict[int, DestSet] = {}
-        for src in (self.static_drops, self.dynamic_drops):
+        for src in (self.static_drops, self.derived_drops, self.dynamic_drops):
             for pid, d in src.items():
                 drops[pid] = d if pid not in drops else drops[pid] | d
         return build_plan(self.config, self.statuses, self.bindings, dests, drops)
