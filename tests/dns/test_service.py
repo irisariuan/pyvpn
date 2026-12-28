@@ -4,7 +4,7 @@ import os
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
-from ipaddress import ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -66,7 +66,7 @@ def test_waits_for_destination_publication_before_answering(
         backend = FakeBackend()
         expected = replace(dests, policy_id=winner)
 
-        async def publish(value: DestSet) -> None:
+        async def publish(value: DestSet, names: tuple[str, ...]) -> None:
             assert value == expected
             entered.set()
             await release.wait()
@@ -125,6 +125,42 @@ def test_chain_matcher_gets_all_cnames_and_controls_publication(winner: int | No
     assert dns.message.from_wire(wire).rcode() == dns.rcode.NOERROR
     expected = [DestSet(1, v4=frozenset({ip_network("192.0.2.10/32")}))] if winner else []
     assert backend.sets == expected
+
+
+def test_callback_receives_the_name_chain_each_address_came_from() -> None:
+    async def upstream(_: PolicyPlan, query: dns.message.Message) -> dns.message.Message:
+        response = dns.message.make_response(query)
+        response.answer.extend(
+            [
+                dns.rrset.from_text("selected.example.", 60, "IN", "CNAME", "edge.example."),
+                dns.rrset.from_text("edge.example.", 60, "IN", "A", "192.0.2.10"),
+            ]
+        )
+        return dns.message.from_wire(response.to_wire())
+
+    seen: list[tuple[DestSet, tuple[str, ...]]] = []
+
+    async def publish(dests: DestSet, names: tuple[str, ...]) -> None:
+        seen.append((dests, names))
+
+    service = PolicyDnsService(
+        upstream, matcher_factory=lambda: FakeRuleMatcher({"selected.example": 1})
+    )
+    service.on_answer(publish)
+    query = dns.message.make_query("selected.example.", "A")
+    plan = replace(_plan(), dests=DestSet(1))
+
+    wire = asyncio.run(_Stub(service, plan).answer(query.to_wire(), tcp=False))
+
+    assert dns.message.from_wire(wire).rcode() == dns.rcode.NOERROR
+    # The daemon needs the chain, not just the address, to re-decide the name
+    # against a new config on reload.
+    assert seen == [
+        (
+            DestSet(1, v4=frozenset({IPv4Network("192.0.2.10")})),
+            ("selected.example", "edge.example"),
+        )
+    ]
 
 
 @pytest.mark.parametrize("asked", ["ads.example", "www.ads.example"])
@@ -260,13 +296,16 @@ def test_service_binding_endpoint_addresses_are_published(
         assert not reply.additional
         return
     assert reply.rcode() == dns.rcode.NOERROR
-    assert backend.sets == [
-        DestSet(
-            1,
-            v4=frozenset({ip_network("192.0.2.10"), ip_network("192.0.2.11")}),
-            v6=frozenset({ip_network("2001:db8::1"), ip_network("2001:db8::2")}),
-        )
-    ]
+    # Publication stays per name chain, so an alias splits one owner's
+    # addresses across the chains that carried them. The sets are additive.
+    published = DestSet(1)
+    for dests in backend.sets:
+        published = published | dests
+    assert published == DestSet(
+        1,
+        v4=frozenset({IPv4Network("192.0.2.10"), IPv4Network("192.0.2.11")}),
+        v6=frozenset({IPv6Network("2001:db8::1"), IPv6Network("2001:db8::2")}),
+    )
 
 
 @pytest.mark.parametrize(("kind", "address"), [("A", "192.0.2.10"), ("AAAA", "2001:db8::2")])
@@ -325,6 +364,49 @@ def test_address_followup_uses_cname_origin_until_expiry(
         backend.sets.clear()
         assert (await lookup("edge.example.")).rcode() == dns.rcode.NOERROR
         assert not backend.sets
+
+    asyncio.run(run())
+
+
+def test_a_later_lookup_of_an_inherited_alias_publishes_the_full_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An alias reached from a selected name keeps that name when re-looked up.
+
+    ``selected.example`` answers ``edge.example``; a separate lookup of
+    ``edge.example`` is then matched through the stored origin. The daemon must
+    be told ``("selected.example", "edge.example")``, not just the alias, or a
+    reload cannot see that the selected name is what put the address there.
+    """
+    monkeypatch.setattr(dns_service, "time", Mock(monotonic=lambda: 100.0))
+
+    async def upstream(_: PolicyPlan, query: dns.message.Message) -> dns.message.Message:
+        owner = query.question[0].name
+        reply = dns.message.make_response(query)
+        if owner == dns.name.from_text("selected.example."):
+            reply.answer.append(dns.rrset.from_text(owner, 4, "IN", "CNAME", "edge.example."))
+        reply.answer.append(dns.rrset.from_text("edge.example.", 300, "IN", "A", "192.0.2.10"))
+        return dns.message.from_wire(reply.to_wire())
+
+    async def run() -> None:
+        matcher = FakeRuleMatcher({"selected.example": 1})
+        service = PolicyDnsService(upstream, matcher_factory=lambda: matcher)
+        backend = FakeBackend()
+        service.on_answer(backend.add_to_set)
+        stub = _Stub(service, replace(_plan(), dests=DestSet(1)))
+
+        async def lookup(name: str) -> None:
+            query = dns.message.make_query(name, "A")
+            await stub.answer(query.to_wire(), tcp=False)
+
+        await lookup("selected.example.")
+        assert backend.names == [("selected.example", "edge.example")]
+
+        # A separate lookup of the alias alone: matched through the origin.
+        backend.sets.clear()
+        backend.names.clear()
+        await lookup("edge.example.")
+        assert backend.names == [("selected.example", "edge.example")]
 
     asyncio.run(run())
 
@@ -776,7 +858,7 @@ def test_unavailable_alias_store_withholds_answer(tmp_path: Path) -> None:
     )
 
     # A database write fails after the query and its origin have been read.
-    async def fail_write(_: DestSet) -> None:
+    async def fail_write(_: DestSet, names: tuple[str, ...]) -> None:
         path.unlink()
 
     service.on_answer(fail_write)
