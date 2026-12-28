@@ -572,6 +572,7 @@ async def test_policy_slots_survive_restart(rig: Rig) -> None:
     [
         json.dumps({"enabled": True, "policy_slots": [[1, "a"], ["x", 2]]}),
         json.dumps({"enabled": "yes"}),
+        json.dumps({"learned": [["Office", ["corp.example"], ["not-a-network"]]]}),
         "{not json",
     ],
 )

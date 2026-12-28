@@ -363,6 +363,69 @@ async def test_additive_domain_edit_keeps_learned_dests(config: Config) -> None:
     await r.close()
 
 
+async def test_a_drop_prefix_blocks_a_learned_address(config: Config) -> None:
+    """A static drop: prefix claims a learned address without unlearning it.
+
+    The routed set keeps the address (it is still what DNS said), and the
+    derived drop set is what the plan installs, so a cached answer stops
+    reaching the target. The derived set is recomputed every apply and never
+    persisted, so removing the ASN prefix releases the address again.
+    """
+    r, backend, _ = make()
+    await r.set_config(config)
+    await r.update_targets({"office": up("office", "wlan1")})
+    await r.add_dests(DestSet(3, frozenset({NET_A})))
+    office = config.policies[2]
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cidr:10.20.0.0/16")})
+    after = config.model_copy(update={"policies": (*config.policies[:2], dropped)})
+    await r.commit_config(after, (DestSet(3, frozenset({NET_A}), drop=True),), {})
+    assert r.derived_drops == {3: DestSet(3, frozenset({NET_A}), drop=True)}
+    # Nothing derived was written into the persisted learned drop state.
+    assert r.dynamic_drops == {}
+    assert backend.last.policies[2].drops == DestSet(3, frozenset({NET_A}), drop=True)
+    await r.close()
+
+
+async def test_removing_the_drop_prefix_releases_a_derived_address(config: Config) -> None:
+    """An ASN refresh that drops a prefix must unblock the address again."""
+    r, backend, _ = make()
+    await r.set_config(config)
+    await r.update_targets({"office": up("office", "wlan1")})
+    await r.add_dests(DestSet(3, frozenset({NET_A})))
+    office = config.policies[2]
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cidr:10.20.0.0/16")})
+    with_drop = config.model_copy(update={"policies": (*config.policies[:2], dropped)})
+    await r.commit_config(with_drop, (DestSet(3, frozenset({NET_A}), drop=True),), {})
+    assert backend.last.policies[2].drops
+
+    # The next apply resolves the ASN cache again; the prefix is gone.
+    await r.commit_config(with_drop, (), {})
+    await r.reconcile()
+    assert r.derived_drops == {}
+    assert not backend.last.policies[2].drops
+    await r.close()
+
+
+async def test_a_drop_prefix_leaves_uncovered_learned_addresses_routed(config: Config) -> None:
+    r, _, _ = make()
+    await r.set_config(config)
+    await r.update_targets({"office": up("office", "wlan1")})
+    await r.add_dests(DestSet(3, frozenset({NET_A, NET_B})))
+    office = config.policies[2]
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cidr:10.20.0.0/16")})
+    await r.commit_config(
+        config.model_copy(update={"policies": (*config.policies[:2], dropped)}),
+        (DestSet(3, frozenset({NET_A}), drop=True),),
+        {},
+    )
+    # Only the covered address is derived into the drop set.
+    assert r.derived_drops == {3: DestSet(3, frozenset({NET_A}), drop=True)}
+    assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_A, NET_B}))}
+    await r.close()
+
+
 class StuckStopDns(FakeDnsService):
     def __init__(self) -> None:
         super().__init__()

@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass
+from ipaddress import ip_network
 from pathlib import Path
 
 
@@ -55,6 +56,22 @@ def _strings(raw: object, what: str) -> tuple[str, ...]:
     return tuple(raw)
 
 
+def _networks(raw: object, what: str) -> tuple[str, ...]:
+    """Learned destinations, each of which must parse as a network.
+
+    The addresses come from DNS answers and are restored into the routing
+    sets, so a malformed entry would surface as a traceback deep in the
+    reconciler. Refuse it here, where the daemon can report a clean error.
+    """
+    nets = _strings(raw, what)
+    for net in nets:
+        try:
+            ip_network(net, strict=False)
+        except ValueError:
+            raise StateError(f"{what} entry {net!r} is not a network") from None
+    return nets
+
+
 def _learned(
     raw: object, what: str = "learned"
 ) -> tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...]:
@@ -66,7 +83,7 @@ def _learned(
     for item in raw:
         if not (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)):
             raise StateError(f"bad {what} entry {item!r}")
-        out.append((item[0], _strings(item[1], "domains"), _strings(item[2], "networks")))
+        out.append((item[0], _strings(item[1], "domains"), _networks(item[2], "networks")))
     return tuple(out)
 
 
