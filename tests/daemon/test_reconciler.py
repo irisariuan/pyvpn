@@ -489,6 +489,25 @@ async def test_reclassification_consults_a_scoped_matcher(config: Config) -> Non
     await r.close()
 
 
+async def test_a_failed_reload_restores_the_name_table(config: Config) -> None:
+    """Reclassification edits learned_names; a rollback must cover it too."""
+    backend, dns = FakeBackend(), FakeDnsService()
+    r = Reconciler(backend, dns, retry_initial=60)
+    await r.set_config(config, matcher=PolicyMatcher.from_config(config))
+    office = config.policies[2]
+    await r.add_dests(DestSet(3, frozenset({NET_A})), ("cache.example",))
+    before = dict(r.learned_names)
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:cache.example")})
+    after = config.model_copy(update={"policies": (*config.policies[:2], dropped)})
+    backend.fail_apply = 1
+    with pytest.raises(RuntimeError, match="simulated failure"):
+        await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
+    assert r.learned_names == before
+    assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_A}))}
+    await r.close()
+
+
 class StuckStopDns(FakeDnsService):
     def __init__(self) -> None:
         super().__init__()

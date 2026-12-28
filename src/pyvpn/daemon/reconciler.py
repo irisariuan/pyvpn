@@ -424,10 +424,11 @@ class Reconciler:
             self.static_drops,
             self.dynamic_drops,
             self._generation,
+            dict(self.learned_names),
         )
 
     def _restore(self, saved: tuple[object, ...]) -> None:
-        config, bindings, static, dynamic, static_drop, dynamic_drop, generation = saved
+        config, bindings, static, dynamic, static_drop, dynamic_drop, generation, names = saved
         # The snapshot is built by ``_snapshot`` from these same fields.
         self.config = config  # type: ignore[assignment]
         self.bindings = bindings  # type: ignore[assignment]
@@ -436,6 +437,9 @@ class Reconciler:
         self.static_drops = static_drop  # type: ignore[assignment]
         self.dynamic_drops = dynamic_drop  # type: ignore[assignment]
         self._generation = generation  # type: ignore[assignment]
+        # Reclassification edits the name table too; a failed reload must leave
+        # the provenance matching the sets it was rolled back to.
+        self.learned_names = names  # type: ignore[assignment]
 
     async def update_targets(self, statuses: Mapping[str, TargetStatus]) -> None:
         self.statuses = dict(statuses)
