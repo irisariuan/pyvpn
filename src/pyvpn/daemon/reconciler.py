@@ -171,7 +171,9 @@ class Reconciler:
         # re-decide the name against the new rules. ``DestSet`` keeps only
         # addresses, and a newly added ``drop:`` rule for a hostname cannot be
         # applied to an address without knowing the name that produced it.
-        self.learned_names: dict[tuple[int, IPv4Network | IPv6Network], tuple[str, ...]] = {}
+        self.learned_names: dict[
+            tuple[int, IPv4Network | IPv6Network], tuple[tuple[str, ...], ...]
+        ] = {}
 
         self.enabled = True
         self.applied: RoutingPlan | None = None
@@ -337,34 +339,49 @@ class Reconciler:
         self._generation = next(self._generations)
 
     def _reclassify_learned(self, config: Config, matcher: RuleMatcher | None) -> None:
-        """Move learned addresses whose name the new rules decide differently.
+        """Rebuild the learned sets from the chains they were learned under.
 
         ``_carry_learned_dests`` keeps a set when the new ``domains`` only add
         rules, so an address learned before a reload survives it. A *hostname*
         ``drop:`` rule added by that reload cannot be applied to an address
-        without the name that produced it, which is why ``learned_names`` is
-        kept: each address is re-decided here by its chain against the new
-        matcher and moved between the route and drop sets, or dropped entirely
-        when no policy claims its name any more (fail closed: the address falls
-        back to the default route instead of staying routed by a stale answer).
+        without the names that produced it, which is why ``learned_names`` is
+        kept: each address is re-decided here against the new matcher.
+
+        The sets are rebuilt rather than edited in place, because one address
+        may move between the route and drop sets; editing a dictionary while
+        walking it loses an earlier removal. An address with no recorded chain
+        (learned before names were kept) is carried through untouched: there is
+        nothing to re-decide it with, and dropping it would empty the set on
+        every upgrade.
         """
         if matcher is None:
             return
-        for name, learned in (("route", self.dynamic_dests), ("drop", self.dynamic_drops)):
-            for pid, dests in list(learned.items()):
-                addresses: tuple[IPv4Network | IPv6Network, ...] = (*dests.v4, *dests.v6)
+        route = self.dynamic_dests
+        drops = self.dynamic_drops
+        self.dynamic_dests = {}
+        self.dynamic_drops = {}
+        previous_names = self.learned_names
+        self.learned_names = {}
+        for is_drop, dests in ((False, route), (True, drops)):
+            for policy_id, held in dests.items():
+                addresses: tuple[IPv4Network | IPv6Network, ...] = (*held.v4, *held.v6)
                 for address in addresses:
-                    chain = self.learned_names.get((pid, address))
-                    if chain is None:
-                        # Learned before names were kept: nothing to re-decide.
+                    chains = previous_names.get((policy_id, address), ())
+                    if not chains:
+                        # Learned before names were kept: keep it as it is.
+                        self._place(policy_id, address, is_drop=is_drop)
                         continue
-                    moved = self._redecide(
-                        pid, address, chain, matcher, config, is_drop=name == "drop"
-                    )
-                    if moved:
-                        learned[pid] = _without(dests, address)
-                        if not learned[pid]:
-                            del learned[pid]
+                    for chain in chains:
+                        self._redecide(policy_id, address, chain, matcher, config, is_drop=is_drop)
+
+    def _place(self, policy_id: int, address: IPv4Network | IPv6Network, *, is_drop: bool) -> None:
+        """Put ``address`` in one of ``policy_id``'s learned sets."""
+        target = self.dynamic_drops if is_drop else self.dynamic_dests
+        held = target.get(policy_id) or DestSet(policy_id, drop=is_drop)
+        if isinstance(address, IPv4Network):
+            target[policy_id] = replace(held, v4=held.v4 | {address})
+        else:
+            target[policy_id] = replace(held, v6=held.v6 | {address})
 
     def _redecide(
         self,
@@ -375,29 +392,24 @@ class Reconciler:
         config: Config,
         *,
         is_drop: bool,
-    ) -> bool:
-        """Re-place ``address`` under its chain; True when it left its set."""
+    ) -> None:
+        """Place ``address`` under what one of its chains decides now."""
         owner = decide_chain(matcher, chain)
         if owner is None:
-            self.learned_names.pop((pid, address), None)
-            return True
+            # This name no longer matches anything. Other chains for the same
+            # address may still place it, so nothing is decided here.
+            return
         owner_pid, drop = owner
-        if owner_pid == pid and drop == is_drop:
-            return False  # same policy, same side: leave it alone
-        self.learned_names.pop((pid, address), None)
         if drop and not _has_drop_rules(config, owner_pid):
             # A policy with no drop: rules would have no set to fail closed
             # into, so the address is dropped rather than left routed.
             log.warning("dropping learned %s: policy %d has no drop rules", address, owner_pid)
-            return True
-        target = self.dynamic_drops if drop else self.dynamic_dests
-        moved = target.get(owner_pid) or DestSet(owner_pid, drop=drop)
-        if isinstance(address, IPv4Network):
-            target[owner_pid] = replace(moved, v4=moved.v4 | {address})
-        else:
-            target[owner_pid] = replace(moved, v6=moved.v6 | {address})
-        self.learned_names[(owner_pid, address)] = chain
-        return True
+            return
+        self._place(owner_pid, address, is_drop=drop)
+        key = (owner_pid, address)
+        known = self.learned_names.get(key, ())
+        if chain not in known:
+            self.learned_names[key] = (*known, chain)
 
     def _snapshot(self) -> tuple[object, ...]:
         return (
@@ -478,15 +490,18 @@ class Reconciler:
                 prev = learned.get(dests.policy_id)
                 learned[dests.policy_id] = dests if prev is None else prev | dests
                 if names:
-                    # An address reached through two chains keeps the first:
-                    # both are protected by this policy, and the later lookup
-                    # replaces the entry anyway.
+                    # Keep *every* chain that reached this address: a drop:
+                    # rule added later for any one of those names has to be
+                    # able to take the address with it.
                     learned_addresses: tuple[IPv4Network | IPv6Network, ...] = (
                         *dests.v4,
                         *dests.v6,
                     )
                     for address in learned_addresses:
-                        self.learned_names.setdefault((dests.policy_id, address), names)
+                        key = (dests.policy_id, address)
+                        held = self.learned_names.get(key, ())
+                        if names not in held:
+                            self.learned_names[key] = (*held, names)
                 self.applied = RoutingPlan(tuple(plans))
                 if learned[dests.policy_id] != prev or self._learned_unsaved:
                     # Only acknowledge the answer once a successor daemon will

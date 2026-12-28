@@ -9,6 +9,7 @@ import pytest
 from pyvpn.config.models import Config
 from pyvpn.daemon.reconciler import DnsNotGoverned, Reconciler
 from pyvpn.match.policy import PolicyMatcher
+from pyvpn.services import RuleMatcher as BaseMatcher
 from pyvpn.state import AppBinding, DestSet, PolicyPlan, RoutingPlan
 from tests.fakes import FakeBackend, FakeDnsService
 from tests.fakes.targets import down, up
@@ -420,6 +421,41 @@ async def test_a_learned_address_without_a_name_is_left_alone(config: Config) ->
     after = config.model_copy(update={"policies": (*config.policies[:2], added)})
     await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
     assert r.dynamic_dests == {3: DestSet(3, frozenset({NET_A}))}
+    await r.close()
+
+
+async def test_every_removal_in_one_pass_is_applied(config: Config) -> None:
+    """Two addresses losing their name in one reload must both leave.
+
+    The old loop assigned ``held = without(held, address)`` from a snapshot
+    captured before the walk, so the second removal silently restored the first.
+    """
+    r, _, _ = make()
+    await r.set_config(config, matcher=PolicyMatcher.from_config(config))
+    office = config.policies[2]
+    await r.add_dests(DestSet(3, frozenset({NET_A, NET_B})), ("gone.example",))
+    assert len(r.dynamic_dests[3].v4 | r.dynamic_dests[3].v6) == 2
+
+    narrowed = office.model_copy(update={"domains": ("still.corp.example",)})
+    after = config.model_copy(update={"policies": (*config.policies[:2], narrowed)})
+    await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
+    assert r.dynamic_dests == {}
+    await r.close()
+
+
+async def test_a_second_chain_still_moves_the_address_on_a_drop_rule(config: Config) -> None:
+    """One address reached by two names: a drop: rule for either must move it."""
+    r, _, _ = make()
+    await r.set_config(config, matcher=PolicyMatcher.from_config(config))
+    office = config.policies[2]
+    await r.add_dests(DestSet(3, frozenset({NET_A})), ("first.example",))
+    await r.add_dests(DestSet(3, frozenset({NET_A})), ("second.example",))
+
+    dropped = office.model_copy(update={"domains": (*office.domains, "drop:second.example")})
+    after = config.model_copy(update={"policies": (*config.policies[:2], dropped)})
+    await r.commit_config(after, (), {}, matcher=PolicyMatcher.from_config(after))
+    assert 3 not in r.dynamic_dests
+    assert r.dynamic_drops == {3: DestSet(3, frozenset({NET_A}), drop=True)}
     await r.close()
 
 
