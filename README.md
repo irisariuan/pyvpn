@@ -92,7 +92,7 @@ The full schema is in
 Check a config before using it:
 
 ```bash
-pyvpn test /etc/pyvpn/config.json     # prints "ok" or a failure (the list of problems is still missing)
+pyvpn test /etc/pyvpn/config.json     # check a config: lists every problem it finds
 pyvpn policy --config /etc/pyvpn/config.json
 ```
 
@@ -109,7 +109,11 @@ pyvpn rules import FILE                    # convert a foreign list to snake rul
 pyvpn rules export POLICY [--config FILE]  # print a policy's rules
 pyvpn install [--scope user]               # print the systemd unit for pyvpn-daemon (--write needs root)
 pyvpn desktop --policy NAME                # print a .desktop launcher for a policy
+pyvpn asn status [--config FILE]           # ASN prefix cache: state and age
+pyvpn asn refresh [--config FILE]          # fetch prefixes for the config's asn: rules
 ```
+
+`pyvpn asn` reads and refreshes the local cache directly; it needs no daemon.
 
 These talk to `pyvpn-daemon` over its socket (`/run/pyvpn/pyvpn.sock` by
 default; pass `--socket PATH` before the command to use another). If no daemon
@@ -122,6 +126,7 @@ pyvpn apps                                 # policy bindings by cgroup and UID
 pyvpn audit                                # what each policy does and does not protect
 pyvpn reload                               # re-read the config
 pyvpn disable                              # remove all pyvpn rules and routes
+pyvpn enable                               # install them again after disable
 ```
 
 Add `--json` before the command (`pyvpn --json status`) for machine-readable
