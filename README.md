@@ -107,7 +107,7 @@ pyvpn rules check FILE                     # validate a destination rule file
 pyvpn rules test FILE NAME...              # show which rule matches a DNS name
 pyvpn rules import FILE                    # convert a foreign list to snake rules
 pyvpn rules export POLICY [--config FILE]  # print a policy's rules
-pyvpn install [--scope user]               # print the systemd unit for pyvpn-daemon (--write needs root)
+pyvpn install                              # print the systemd unit for pyvpn-daemon (--write needs root)
 pyvpn desktop --policy NAME                # print a .desktop launcher for a policy
 ```
 

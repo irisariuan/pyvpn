@@ -91,8 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("command_args", nargs=argparse.REMAINDER, help="command and arguments")
 
-    install = commands.add_parser("install", help="render or write systemd installation files")
-    install.add_argument("--scope", choices=("system", "user"), default="system")
+    install = commands.add_parser(
+        "install",
+        help="render or write the systemd unit (system scope: the daemon needs root)",
+    )
     install.add_argument(
         "--exec-start",
         default=None,
@@ -318,7 +320,7 @@ def _default_daemon_executable() -> str:
 
 def _run_install(args: argparse.Namespace, as_json: bool) -> int:
     unit = render_systemd_unit(args.exec_start or _default_daemon_executable())
-    path = _redirect_path(systemd_unit_path(args.scope), args.root)
+    path = _redirect_path(systemd_unit_path(), args.root)
     if args.write:
         write_install_file(InstallFile(path, unit))
 
